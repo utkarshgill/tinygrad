@@ -65,6 +65,7 @@ def _reject_unsupported_modifiers(fields, name):
   if _is_sync_cmps_u(fields, name): allowed.add('SS')
   if _is_sync_repeated_add(fields, name): allowed.add('SS')
   if _is_repeated_mad(fields, name): allowed.update(('SRC2_R', 'SRC3_R'))
+  if name == 'stg' and _field_or(fields, 'TYPE', -1) == mesa.TYPE_U16: allowed.add('TYPE_HALF')
   unsupported = {'SS', 'JP', 'SAT', 'UL', 'EI', 'ABSNEG', 'SRC1_R', 'SRC2_R', 'SRC3_R',
                  'SRC1_NEG', 'SRC2_NEG', 'SRC3_NEG', 'TYPE_HALF', 'ROUND', 'EQ'}
   if bad := next((field for field, value in fields if field in unsupported - allowed and value), None):
@@ -73,7 +74,7 @@ def _reject_unsupported_modifiers(fields, name):
      not _is_repeated_u16f32(fields, name) and not _is_repeated_mad(fields, name) and not _is_repeated_shl(fields, name) and \
      not _is_repeated_ashr(fields, name):
     raise NotImplementedError('unsupported IR3 modifier SRC_R')
-  if name not in ('cmps.u', 'cmps.s') and _field_or(fields, 'DST_HALF', 0):
+  if name is not None and name not in ('cmps.u', 'cmps.s') and _field_or(fields, 'DST_HALF', 0):
     raise NotImplementedError('unsupported IR3 modifier DST_HALF')
   if name is not None and any(field == 'HALF' and value for field, value in fields):
     raise NotImplementedError('unsupported IR3 modifier HALF')
@@ -94,6 +95,11 @@ def _decode_fields(fields):
   _reject_unsupported_modifiers(fields, name)
   if name is None:
     types = (_field(fields, 'SRC_TYPE'), _field(fields, 'DST_TYPE'))
+    if types == (mesa.TYPE_U16, mesa.TYPE_U16):
+      if not _field(fields, 'DST_HALF') or not any(field == 'IMMED' for field, _ in fields) or _field(fields, 'SY'):
+        raise NotImplementedError('unsupported mov.u16u16 form')
+      return IR3Instruction('mov.u16u16', _reg(_field(fields, 'DST'), True),
+                            (_field(fields, 'IMMED') & 0xffff,), False, 0)
     if types == (mesa.TYPE_U32, mesa.TYPE_U32):
       if any(field == 'IMMED' for field, _ in fields): src = _field(fields, 'IMMED')
       elif any(field == 'CONST' for field, _ in fields): src = _reg(0x1000 | _field(fields, 'CONST'))
@@ -205,6 +211,12 @@ def _decode_fields(fields):
       (_reg(_field(fields, 'SRC1')), _field(fields, 'OFF'), _field(fields, 'SIZE')),
       bool(_field(fields, 'SY')), 0)
   if name == 'stg':
+    if _field(fields, 'TYPE') == mesa.TYPE_U16:
+      if not _field(fields, 'TYPE_HALF') or _field(fields, 'OFF') != 0 or _field(fields, 'SIZE') != 4:
+        raise NotImplementedError('unsupported stg.u16 form')
+      return IR3Instruction('stg.u16', None,
+        (_reg(_field(fields, 'SRC1')), _reg(_field(fields, 'SRC3'), True), 0, 4),
+        bool(_field(fields, 'SY')), 0)
     if _field(fields, 'TYPE') != mesa.TYPE_U32: raise NotImplementedError('unsupported stg type')
     return IR3Instruction('stg.u32', None,
       (_reg(_field(fields, 'SRC1')), _reg(_field(fields, 'SRC3')), _field(fields, 'OFF'), _field(fields, 'SIZE')),
@@ -415,6 +427,9 @@ def execute_ir3(code:bytes, regs:dict[tuple[str, int, int], list[int]], lane_cou
     if inst.name == 'cov.u16s32':
       write(inst.dst, [value & 0xffff for value in regs[inst.srcs[0]]])
       continue
+    if inst.name == 'mov.u16u16':
+      write(inst.dst, [inst.srcs[0]] * lane_count)
+      continue
     if inst.name == 'mov.u32u32':
       src = inst.srcs[0]
       write(inst.dst, [src] * lane_count if isinstance(src, int) else regs[src].copy())
@@ -432,6 +447,17 @@ def execute_ir3(code:bytes, regs:dict[tuple[str, int, int], list[int]], lane_cou
         for lane, (address, enabled) in enumerate(zip(addresses, active, strict=True)):
           if enabled: values[lane] = ctypes.c_uint32.from_address(address + offset + component * 4).value
         write(dst, values)
+      continue
+    if inst.name == 'stg.u16':
+      address_reg, value_reg, offset, size = inst.srcs
+      addresses = [low | high << 32 for low, high in zip(regs[address_reg], regs[_next_reg(address_reg)], strict=True)]
+      if check_range is not None:
+        for address, enabled in zip(addresses, active, strict=True):
+          if enabled: check_range(address + offset, size * 2)
+      for component in range(size):
+        values = regs[_reg_offset(value_reg, component)]
+        for address, value, enabled in zip(addresses, values, active, strict=True):
+          if enabled: ctypes.c_uint16.from_address(address + offset + component * 2).value = value & 0xffff
       continue
     if inst.name == 'stg.u32':
       address_reg, value_reg, offset, size = inst.srcs
