@@ -178,6 +178,14 @@ def test_execute_full_to_half_add():
 
   assert state.read_hr(dst, 0) == f16_bits(1.0009765625)
 
+def test_constant_register_storage():
+  state = WaveState(2, 64)
+  register = IR3Register('c', 3, 1)
+
+  state.load_c(register, f32_bits(1.0))
+
+  assert state.read_c(register) == f32_bits(1.0)
+
 def test_decode_nop():
   expected = IR3Instruction(name='nop', dst=None, srcs=())
 
@@ -213,3 +221,23 @@ def test_half_register_storage():
 
   assert state.read_hr(register, 0) == 0x2345
   assert state.read_hr(register, 1) == 0xabcd
+
+def test_execute_add_constant_source():
+  dst = IR3Register('r', 0, 0)
+  src = IR3Register('r', 1, 0)
+  constant = IR3Register('c', 3, 1)
+  instruction = IR3Instruction(
+    name='add.f',
+    dst=dst,
+    srcs=(IR3Source(src), IR3Source(constant)),
+  )
+  state = WaveState(2, 64)
+
+  state.write_r(src, 0, f32_bits(1.0))
+  state.write_r(src, 1, f32_bits(4.0))
+  state.load_c(constant, f32_bits(2.5))
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == f32_bits(3.5)
+  assert state.read_r(dst, 1) == f32_bits(6.5)
