@@ -46,7 +46,7 @@ class IR3Instruction:
   ei: bool = False
 
 class WaveState:
-  def __init__(self, fiber_count: int, wave_size: int):
+  def __init__(self, fiber_count: int, wave_size: int, constant_buf: Buffer | None = None):
     if not 0 < fiber_count <= wave_size:
       raise ValueError(f'invalid fiber count {fiber_count}')
 
@@ -58,6 +58,9 @@ class WaveState:
 
     self.hr_buf = Buffer('CPU', 64 * 4 * wave_size, dtypes.uint16).ensure_allocated()
     self._hr = self.hr_buf.as_memoryview(force_zero_copy=True).cast('H')
+
+    self.c_buf = constant_buf or Buffer('CPU', 256 * 4, dtypes.uint32).ensure_allocated()
+    self._c = self.c_buf.as_memoryview(force_zero_copy=True).cast('I')
 
   def _register_index(self, register: IR3Register, fiber: int, kind: str) -> int:
     if register.kind != kind:
@@ -82,17 +85,38 @@ class WaveState:
   def read_hr(self, register: IR3Register, fiber: int) -> int:
     return self._hr[self._register_index(register, fiber, 'hr')]
 
+  def _constant_index(self, register: IR3Register) -> int:
+    if register.kind != 'c':
+      raise ValueError(f'expected c register, got {register.kind}')
+    if not 0 <= register.number < 256:
+      raise ValueError(f'invalid constant register number {register.number}')
+    if not 0 <= register.component < 4:
+      raise ValueError(f'invalid register component {register.component}')
+    return register.number * 4 + register.component
+
+  def load_c(self, register: IR3Register, value: int):
+    self._c[self._constant_index(register)] = value & 0xffffffff
+
+  def read_c(self, register: IR3Register) -> int:
+    return self._c[self._constant_index(register)]
+
 class _IR3UOpContext:
   def __init__(self, wave_size: int, fiber_count: int, register_kinds: tuple[str, ...]):
     self.wave_size = wave_size
     self.registers = {
-      kind: UOp.param(slot, dtypes.uint32 if kind == 'r' else dtypes.uint16, 64 * 4 * wave_size)
+      kind: UOp.param(
+        slot,
+        dtypes.uint16 if kind == 'hr' else dtypes.uint32,
+        256 * 4 if kind == 'c' else 64 * 4 * wave_size,
+      )
       for slot, kind in enumerate(register_kinds)
     }
     self.fiber = UOp.range(fiber_count, 0, dtype=dtypes.int)
 
   def register_index(self, register: IR3Register) -> UOp:
     flat = register.number * 4 + register.component
+    if register.kind == 'c':
+      return UOp.const(flat, dtypes.int)
     return UOp.const(flat * self.wave_size, dtypes.int) + self.fiber
 
   def register_buffer(self, register: IR3Register) -> UOp:
@@ -134,13 +158,17 @@ def _add_f_runner(wave_size: int, fiber_count: int, instruction: IR3Instruction)
   src0, src1 = instruction.srcs
   if not isinstance(src0.value, IR3Register) or not isinstance(src1.value, IR3Register):
     raise NotImplementedError('add.f currently requires register sources')
-  if dst.kind not in ('r', 'hr') or src0.value.kind not in ('r', 'hr') or src1.value.kind != src0.value.kind:
-    raise NotImplementedError('add.f currently requires matching source register widths')
+  if dst.kind not in ('r', 'hr'):
+    raise NotImplementedError('add.f currently requires a general-register destination')
+  if src0.value.kind not in ('r', 'hr', 'c') or src1.value.kind not in ('r', 'hr', 'c'):
+    raise NotImplementedError('add.f currently requires full, half, or constant sources')
+  if (src0.value.kind == 'hr') != (src1.value.kind == 'hr'):
+    raise NotImplementedError('add.f currently requires matching source precision')
 
   source_dtype = dtypes.float16 if src0.value.kind == 'hr' else dtypes.float32
   destination_dtype = dtypes.float16 if dst.kind == 'hr' else dtypes.float32
   destination_bits = dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32
-  register_kinds = tuple(kind for kind in ('r', 'hr') if kind in (dst.kind, src0.value.kind))
+  register_kinds = tuple(kind for kind in ('r', 'hr', 'c') if kind in (dst.kind, src0.value.kind, src1.value.kind))
 
   context = _IR3UOpContext(wave_size, fiber_count, register_kinds)
   src0_value = _apply_float_modifiers(
@@ -161,23 +189,11 @@ def _add_f_runner(wave_size: int, fiber_count: int, instruction: IR3Instruction)
 def execute_instruction(state: WaveState, instruction: IR3Instruction):
   if instruction.name != 'add.f':
     raise NotImplementedError(f'unsupported IR3 instruction {instruction.name}')
-  if instruction.dst is None or len(instruction.srcs) != 2:
-    raise ValueError('add.f requires one destination and two sources')
   if instruction.sat or instruction.repeat or any(source.repeat for source in instruction.srcs):
     raise NotImplementedError('add.f saturation and repeat are not implemented')
 
-  dst = instruction.dst
-  src0_value, src1_value = (source.value for source in instruction.srcs)
-
-  if not isinstance(dst, IR3Register) or dst.kind not in ('r', 'hr'):
-    raise NotImplementedError('add.f currently requires a general-register destination')
-  if not isinstance(src0_value, IR3Register) or not isinstance(src1_value, IR3Register):
-    raise NotImplementedError('add.f currently requires register sources')
-  if src0_value.kind not in ('r', 'hr') or src1_value.kind != src0_value.kind:
-    raise NotImplementedError('add.f currently requires matching source register widths')
-
   runner, register_kinds = _add_f_runner(state.wave_size, state.fiber_count, instruction)
-  buffers = {'r': state.r_buf, 'hr': state.hr_buf}
+  buffers = {'r': state.r_buf, 'hr': state.hr_buf, 'c': state.c_buf}
   runner(*(buffers[kind]._buf for kind in register_kinds))
 
 def execute_instructions(state: WaveState, instructions: list[IR3Instruction]):
