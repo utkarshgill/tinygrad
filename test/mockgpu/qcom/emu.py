@@ -7,7 +7,7 @@ from tinygrad.codegen import to_program
 from tinygrad.device import Buffer, Device
 from tinygrad.engine.realize import get_runtime
 from tinygrad.helpers import Context
-from tinygrad.uop.ops import AddrSpace, KernelInfo, UOp
+from tinygrad.uop.ops import AddrSpace, KernelInfo, Ops, UOp
 from tinygrad.runtime.autogen import libc, mesa
 
 # IR3 float-immediate lookup table from Mesa ir3-common.xml #flut.
@@ -16,6 +16,15 @@ _FLOAT_IMMEDIATE_BITS = (
   0x402df854, 0x40490fdb, 0x3ea2f983, 0x3f317218,
   0x3fb8aa3b, 0x3e9a209b, 0x40549a78, 0x40800000,
 )
+
+_CAT2_BINARY_OPS = {
+  'add.f': Ops.ADD,
+  'and.b': Ops.AND,
+  'or.b': Ops.OR,
+  'shl.b': Ops.SHL,
+  'shr.b': Ops.SHR,
+  'ashr.b': Ops.SHR,
+}
 
 @dataclass(frozen=True)
 class IR3Register:
@@ -178,7 +187,7 @@ def _compile_cat2(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
       src1_value = _apply_float_modifiers(
         context.read_register(src1.value).bitcast(source_dtype), src1.absolute, src1.negate)
 
-      result = src0_value + src1_value
+      result = src0_value.alu(_CAT2_BINARY_OPS[instruction.name], src1_value)
       if source_dtype == dtypes.float16 and destination_dtype == dtypes.float32:
         rounded_bits = UOp.placeholder((context.fiber_count,), dtypes.uint16, slot=0, addrspace=AddrSpace.REG)
         rounding_store = rounded_bits.index(context.fiber).store(result.bitcast(dtypes.uint16))
@@ -186,29 +195,45 @@ def _compile_cat2(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
 
       result = result.cast(destination_dtype).bitcast(destination_bits)
       return context.write_register(dst, result)
-    case 'ashr.b' | 'shr.b' | 'shl.b':
+    case name if _CAT2_BINARY_OPS.get(name) in (Ops.SHL, Ops.SHR):
       if instruction.dst is None or len(instruction.srcs) != 2:
-        raise ValueError(f'{instruction.name} requires one destination and two sources')
+        raise ValueError(f'{name} requires one destination and two sources')
 
       value, shift = instruction.srcs
       if instruction.dst.kind != 'r' or not isinstance(value.value, IR3Register) or value.value.kind != 'r':
-        raise NotImplementedError(f'{instruction.name} currently requires full registers')
+        raise NotImplementedError(f'{name} currently requires full registers')
       if isinstance(shift.value, int):
         shift_value = UOp.const(shift.value & 31, dtypes.uint32)
       elif isinstance(shift.value, IR3Register) and shift.value.kind == 'r':
         shift_value = context.read_register(shift.value) & UOp.const(31, dtypes.uint32)
       else:
-        raise NotImplementedError(f'{instruction.name} currently requires a full-register or immediate shift')
+        raise NotImplementedError(f'{name} currently requires a full-register or immediate shift')
       if instruction.sat or instruction.repeat or any(
         source.repeat or source.absolute or source.negate for source in instruction.srcs
       ):
-        raise NotImplementedError(f'{instruction.name} modifiers and repeat are not implemented')
+        raise NotImplementedError(f'{name} modifiers and repeat are not implemented')
 
       result = context.read_register(value.value)
-      if instruction.name == 'ashr.b':
+      if name == 'ashr.b':
         result, shift_value = result.bitcast(dtypes.int32), shift_value.bitcast(dtypes.int32)
-      result = result << shift_value if instruction.name == 'shl.b' else result >> shift_value
+      result = result.alu(_CAT2_BINARY_OPS[name], shift_value)
       return context.write_register(instruction.dst, result.bitcast(dtypes.uint32))
+    case name if _CAT2_BINARY_OPS.get(name) in (Ops.AND, Ops.OR, Ops.XOR):
+      if instruction.dst is None or len(instruction.srcs) != 2:
+        raise ValueError(f'{name} requires one destination and two sources')
+
+      src0, src1 = instruction.srcs
+      if instruction.dst.kind != 'r' or not isinstance(src0.value, IR3Register) or src0.value.kind != 'r' or \
+         not isinstance(src1.value, IR3Register) or src1.value.kind != 'r':
+        raise NotImplementedError(f'{name} currently requires full registers')
+      if instruction.sat or instruction.repeat or any(
+        source.repeat or source.absolute or source.negate for source in instruction.srcs
+      ):
+        raise NotImplementedError(f'{name} modifiers and repeat are not implemented')
+
+      value0, value1 = context.read_register(src0.value), context.read_register(src1.value)
+      result = value0.alu(_CAT2_BINARY_OPS[name], value1)
+      return context.write_register(instruction.dst, result)
     case _:
       raise NotImplementedError(f'unsupported Cat2 instruction {instruction.name}')
 

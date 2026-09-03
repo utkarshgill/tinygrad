@@ -333,3 +333,47 @@ def test_execute_shift_left():
 
   assert state.read_r(dst, 0) == 0x00000002
   assert state.read_r(dst, 1) == 0x00000002
+
+def test_execute_bitwise_and():
+  dst = IR3Register('r', 0, 0)
+  left = IR3Register('r', 1, 0)
+  right = IR3Register('r', 2, 0)
+  instruction = IR3Instruction(
+    category=2,
+    name='and.b',
+    dst=dst,
+    srcs=(IR3Source(left), IR3Source(right)),
+  )
+  state = WaveState(2, 64)
+
+  state.write_r(left, 0, 0xf0f0f0f0)
+  state.write_r(right, 0, 0x0ff00ff0)
+  state.write_r(left, 1, 0xffffffff)
+  state.write_r(right, 1, 0x12345678)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0x00f000f0
+  assert state.read_r(dst, 1) == 0x12345678
+
+def test_execute_bitwise_or():
+  dst = IR3Register('r', 0, 0)
+  left = IR3Register('r', 1, 0)
+  right = IR3Register('r', 2, 0)
+  instruction = IR3Instruction(
+    category=2,
+    name='or.b',
+    dst=dst,
+    srcs=(IR3Source(left), IR3Source(right)),
+  )
+  state = WaveState(2, 64)
+
+  state.write_r(left, 0, 0xf0f00000)
+  state.write_r(right, 0, 0x00000ff0)
+  state.write_r(left, 1, 0x12000000)
+  state.write_r(right, 1, 0x00345678)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0xf0f00ff0
+  assert state.read_r(dst, 1) == 0x12345678
