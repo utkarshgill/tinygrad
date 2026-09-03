@@ -33,6 +33,7 @@ class IR3Source:
 
 @dataclass(frozen=True)
 class IR3Instruction:
+  category: int
   name: str
   dst: IR3Register | None
   srcs: tuple[IR3Source, ...]
@@ -103,6 +104,7 @@ class WaveState:
 class _IR3UOpContext:
   def __init__(self, wave_size: int, fiber_count: int, register_kinds: tuple[str, ...]):
     self.wave_size = wave_size
+    self.fiber_count = fiber_count
     self.registers = {
       kind: UOp.param(
         slot,
@@ -149,50 +151,82 @@ def _compile_runner(store: UOp, fiber: UOp, name: str):
     program = to_program(sink, Device['CPU'].renderer)
     return get_runtime('CPU', program)
 
+def _compile_cat2(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
+  match instruction.name:
+    case 'add.f':
+      if instruction.dst is None or len(instruction.srcs) != 2:
+        raise ValueError('add.f requires one destination and two sources')
+      if instruction.sat or instruction.repeat or any(source.repeat for source in instruction.srcs):
+        raise NotImplementedError('add.f saturation and repeat are not implemented')
+
+      dst = instruction.dst
+      src0, src1 = instruction.srcs
+      if not isinstance(src0.value, IR3Register) or not isinstance(src1.value, IR3Register):
+        raise NotImplementedError('add.f currently requires register sources')
+      if dst.kind not in ('r', 'hr'):
+        raise NotImplementedError('add.f currently requires a general-register destination')
+      if src0.value.kind not in ('r', 'hr', 'c') or src1.value.kind not in ('r', 'hr', 'c'):
+        raise NotImplementedError('add.f currently requires full, half, or constant sources')
+      if (src0.value.kind == 'hr') != (src1.value.kind == 'hr'):
+        raise NotImplementedError('add.f currently requires matching source precision')
+
+      source_dtype = dtypes.float16 if src0.value.kind == 'hr' else dtypes.float32
+      destination_dtype = dtypes.float16 if dst.kind == 'hr' else dtypes.float32
+      destination_bits = dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32
+      src0_value = _apply_float_modifiers(
+        context.read_register(src0.value).bitcast(source_dtype), src0.absolute, src0.negate)
+      src1_value = _apply_float_modifiers(
+        context.read_register(src1.value).bitcast(source_dtype), src1.absolute, src1.negate)
+
+      result = src0_value + src1_value
+      if source_dtype == dtypes.float16 and destination_dtype == dtypes.float32:
+        rounded_bits = UOp.placeholder((context.fiber_count,), dtypes.uint16, slot=0, addrspace=AddrSpace.REG)
+        rounding_store = rounded_bits.index(context.fiber).store(result.bitcast(dtypes.uint16))
+        result = rounded_bits.after(rounding_store).index(context.fiber).load().bitcast(dtypes.float16)
+
+      result = result.cast(destination_dtype).bitcast(destination_bits)
+      return context.write_register(dst, result)
+    case 'ashr.b':
+      if instruction.dst is None or len(instruction.srcs) != 2:
+        raise ValueError('ashr.b requires one destination and two sources')
+
+      value, shift = instruction.srcs
+      if instruction.dst.kind != 'r' or not isinstance(value.value, IR3Register) or value.value.kind != 'r':
+        raise NotImplementedError('ashr.b currently requires full registers')
+      if isinstance(shift.value, int):
+        shift_value = UOp.const(shift.value & 31, dtypes.int32)
+      elif isinstance(shift.value, IR3Register) and shift.value.kind == 'r':
+        shift_value = context.read_register(shift.value).bitcast(dtypes.int32)
+        shift_value = shift_value & UOp.const(31, dtypes.int32)
+      else:
+        raise NotImplementedError('ashr.b currently requires a full-register or immediate shift')
+      if instruction.sat or instruction.repeat or any(
+        source.repeat or source.absolute or source.negate for source in instruction.srcs
+      ):
+        raise NotImplementedError('ashr.b modifiers and repeat are not implemented')
+
+      result = context.read_register(value.value).bitcast(dtypes.int32)
+      result = result >> shift_value
+      return context.write_register(instruction.dst, result.bitcast(dtypes.uint32))
+    case _:
+      raise NotImplementedError(f'unsupported Cat2 instruction {instruction.name}')
+
+def _compile_instruction(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
+  match instruction.category:
+    case 2: return _compile_cat2(context, instruction)
+    case _: raise NotImplementedError(f'unsupported IR3 category {instruction.category}')
+
 @functools.cache
-def _add_f_runner(wave_size: int, fiber_count: int, instruction: IR3Instruction):
-  if instruction.dst is None or len(instruction.srcs) != 2:
-    raise ValueError('add.f requires one destination and two sources')
-
-  dst = instruction.dst
-  src0, src1 = instruction.srcs
-  if not isinstance(src0.value, IR3Register) or not isinstance(src1.value, IR3Register):
-    raise NotImplementedError('add.f currently requires register sources')
-  if dst.kind not in ('r', 'hr'):
-    raise NotImplementedError('add.f currently requires a general-register destination')
-  if src0.value.kind not in ('r', 'hr', 'c') or src1.value.kind not in ('r', 'hr', 'c'):
-    raise NotImplementedError('add.f currently requires full, half, or constant sources')
-  if (src0.value.kind == 'hr') != (src1.value.kind == 'hr'):
-    raise NotImplementedError('add.f currently requires matching source precision')
-
-  source_dtype = dtypes.float16 if src0.value.kind == 'hr' else dtypes.float32
-  destination_dtype = dtypes.float16 if dst.kind == 'hr' else dtypes.float32
-  destination_bits = dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32
-  register_kinds = tuple(kind for kind in ('r', 'hr', 'c') if kind in (dst.kind, src0.value.kind, src1.value.kind))
-
+def _get_runner(wave_size: int, fiber_count: int, instruction: IR3Instruction):
+  registers = tuple(source.value for source in instruction.srcs if isinstance(source.value, IR3Register))
+  if instruction.dst is not None: registers = (instruction.dst,) + registers
+  register_kinds = tuple(kind for kind in ('r', 'hr', 'c') if any(register.kind == kind for register in registers))
   context = _IR3UOpContext(wave_size, fiber_count, register_kinds)
-  src0_value = _apply_float_modifiers(
-    context.read_register(src0.value).bitcast(source_dtype), src0.absolute, src0.negate)
-  src1_value = _apply_float_modifiers(
-    context.read_register(src1.value).bitcast(source_dtype), src1.absolute, src1.negate)
-
-  result = src0_value + src1_value
-  if source_dtype == dtypes.float16 and destination_dtype == dtypes.float32:
-    rounded_bits = UOp.placeholder((fiber_count,), dtypes.uint16, slot=0, addrspace=AddrSpace.REG)
-    rounding_store = rounded_bits.index(context.fiber).store(result.bitcast(dtypes.uint16))
-    result = rounded_bits.after(rounding_store).index(context.fiber).load().bitcast(dtypes.float16)
-
-  result = result.cast(destination_dtype).bitcast(destination_bits)
-  store = context.write_register(dst, result)
-  return _compile_runner(store, context.fiber, 'ir3_add_f'), register_kinds
+  store = _compile_instruction(context, instruction)
+  return _compile_runner(store, context.fiber, f'ir3_{instruction.name.replace(".", "_")}'), register_kinds
 
 def execute_instruction(state: WaveState, instruction: IR3Instruction):
-  if instruction.name != 'add.f':
-    raise NotImplementedError(f'unsupported IR3 instruction {instruction.name}')
-  if instruction.sat or instruction.repeat or any(source.repeat for source in instruction.srcs):
-    raise NotImplementedError('add.f saturation and repeat are not implemented')
-
-  runner, register_kinds = _add_f_runner(state.wave_size, state.fiber_count, instruction)
+  runner, register_kinds = _get_runner(state.wave_size, state.fiber_count, instruction)
   buffers = {'r': state.r_buf, 'hr': state.hr_buf, 'c': state.c_buf}
   runner(*(buffers[kind]._buf for kind in register_kinds))
 
@@ -301,7 +335,16 @@ def _decode_cat0(raw_fields: list[tuple[str, str | int]]) -> IR3Instruction:
   if eq:
     raise NotImplementedError('Cat0 EQ is not implemented')
 
-  return IR3Instruction(name, None, (), sy=sy, ss=ss, jp=jp, repeat=repeat)
+  return IR3Instruction(
+    category=0,
+    name=name,
+    dst=None,
+    srcs=(),
+    sy=sy,
+    ss=ss,
+    jp=jp,
+    repeat=repeat,
+  )
 
 def _decode_instruction(category: int, raw_fields: list[tuple[str, str | int]]) -> IR3Instruction:
   if category == 0: return _decode_cat0(raw_fields)
@@ -322,6 +365,7 @@ def _decode_instruction(category: int, raw_fields: list[tuple[str, str | int]]) 
   srcs = tuple(_read_source(fields, slot) for slot in range(1, source_count + 1))
 
   return IR3Instruction(
+    category=category,
     name=name,
     dst=dst,
     srcs=srcs,
