@@ -9,6 +9,7 @@ def f16_bits(value: float) -> int:
 
 def test_decode_add():
   expected = IR3Instruction(
+    category=2,
     name='add.f',
     dst=IR3Register('r', 2, 3),
     srcs=(
@@ -21,6 +22,7 @@ def test_decode_add():
 
 def test_decode_add_half_constant():
   expected = IR3Instruction(
+    category=2,
     name='add.f',
     dst=IR3Register('hr', 0, 2),
     srcs=(
@@ -33,6 +35,7 @@ def test_decode_add_half_constant():
 
 def test_decode_integer_immediate():
   expected = IR3Instruction(
+    category=2,
     name='sub.u',
     dst=IR3Register('hr', 1, 2),
     srcs=(
@@ -44,6 +47,7 @@ def test_decode_integer_immediate():
 
 def test_decode_float_immediate():
   expected = IR3Instruction(
+    category=2,
     name='mul.f',
     dst=IR3Register('r', 6, 0),
     srcs=(
@@ -56,6 +60,7 @@ def test_decode_float_immediate():
 
 def test_decode_add_with_delay_slots():
   expected = IR3Instruction(
+    category=2,
     name='add.f',
     dst=IR3Register('r', 0, 2),
     srcs=(
@@ -105,6 +110,7 @@ def test_execute_add_source_modifiers():
   src0 = IR3Register('r', 1, 0)
   src1 = IR3Register('r', 2, 0)
   instruction = IR3Instruction(
+    category=2,
     name='add.f',
     dst=dst,
     srcs=(
@@ -126,6 +132,7 @@ def test_execute_half_add():
   src0 = IR3Register('hr', 1, 0)
   src1 = IR3Register('hr', 2, 0)
   instruction = IR3Instruction(
+    category=2,
     name='add.f',
     dst=dst,
     srcs=(IR3Source(src0), IR3Source(src1)),
@@ -147,6 +154,7 @@ def test_execute_half_to_full_add_rounds_to_half():
   src0 = IR3Register('hr', 1, 0)
   src1 = IR3Register('hr', 2, 0)
   instruction = IR3Instruction(
+    category=2,
     name='add.f',
     dst=dst,
     srcs=(IR3Source(src0), IR3Source(src1)),
@@ -165,6 +173,7 @@ def test_execute_full_to_half_add():
   src0 = IR3Register('r', 1, 0)
   src1 = IR3Register('r', 2, 0)
   instruction = IR3Instruction(
+    category=2,
     name='add.f',
     dst=dst,
     srcs=(IR3Source(src0), IR3Source(src1)),
@@ -187,12 +196,12 @@ def test_constant_register_storage():
   assert state.read_c(register) == f32_bits(1.0)
 
 def test_decode_nop():
-  expected = IR3Instruction(name='nop', dst=None, srcs=())
+  expected = IR3Instruction(category=0, name='nop', dst=None, srcs=())
 
   assert decode_ir3(bytes.fromhex('0000000000000000')) == [expected]
 
 def test_decode_end():
-  expected = IR3Instruction(name='end', dst=None, srcs=())
+  expected = IR3Instruction(category=0, name='end', dst=None, srcs=())
 
   assert decode_ir3(bytes.fromhex('0000000000000003')) == [expected]
 
@@ -227,6 +236,7 @@ def test_execute_add_constant_source():
   src = IR3Register('r', 1, 0)
   constant = IR3Register('c', 3, 1)
   instruction = IR3Instruction(
+    category=2,
     name='add.f',
     dst=dst,
     srcs=(IR3Source(src), IR3Source(constant)),
@@ -241,3 +251,47 @@ def test_execute_add_constant_source():
 
   assert state.read_r(dst, 0) == f32_bits(3.5)
   assert state.read_r(dst, 1) == f32_bits(6.5)
+
+def test_execute_arithmetic_shift_right():
+  instruction, = decode_ir3(bytes.fromhex('00001f2003081847'))
+  state = WaveState(3, 64)
+  src = IR3Register('r', 0, 0)
+  dst = IR3Register('r', 0, 3)
+
+  state.write_r(src, 0, 8)
+  state.write_r(src, 1, 0xfffffff8)
+  state.write_r(src, 2, 0x80000000)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0
+  assert state.read_r(dst, 1) == 0xffffffff
+  assert state.read_r(dst, 2) == 0xffffffff
+
+def test_execute_arithmetic_shift_right_register():
+  dst = IR3Register('r', 0, 2)
+  value = IR3Register('r', 1, 0)
+  shift = IR3Register('r', 2, 0)
+  instruction = IR3Instruction(
+    category=2,
+    name='ashr.b',
+    dst=dst,
+    srcs=(IR3Source(value), IR3Source(shift)),
+  )
+  state = WaveState(4, 64)
+
+  state.write_r(value, 0, 0xfffffff8)
+  state.write_r(shift, 0, 1)
+  state.write_r(value, 1, 0x80000000)
+  state.write_r(shift, 1, 31)
+  state.write_r(value, 2, 0x12345678)
+  state.write_r(shift, 2, 32)
+  state.write_r(value, 3, 0xfffffff8)
+  state.write_r(shift, 3, 33)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0xfffffffc
+  assert state.read_r(dst, 1) == 0xffffffff
+  assert state.read_r(dst, 2) == 0x12345678
+  assert state.read_r(dst, 3) == 0xfffffffc
