@@ -295,3 +295,41 @@ def test_execute_arithmetic_shift_right_register():
   assert state.read_r(dst, 1) == 0xffffffff
   assert state.read_r(dst, 2) == 0x12345678
   assert state.read_r(dst, 3) == 0xfffffffc
+
+def test_execute_logical_shift_right():
+  dst = IR3Register('r', 0, 2)
+  value = IR3Register('r', 1, 0)
+  instruction = IR3Instruction(
+    category=2,
+    name='shr.b',
+    dst=dst,
+    srcs=(IR3Source(value), IR3Source(1)),
+  )
+  state = WaveState(2, 64)
+
+  state.write_r(value, 0, 0xfffffff8)
+  state.write_r(value, 1, 0x80000000)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0x7ffffffc
+  assert state.read_r(dst, 1) == 0x40000000
+
+def test_execute_shift_left():
+  dst = IR3Register('r', 0, 2)
+  value = IR3Register('r', 1, 0)
+  instruction = IR3Instruction(
+    category=2,
+    name='shl.b',
+    dst=dst,
+    srcs=(IR3Source(value), IR3Source(1)),
+  )
+  state = WaveState(2, 64)
+
+  state.write_r(value, 0, 0x80000001)
+  state.write_r(value, 1, 0x00000001)
+
+  execute_instruction(state, instruction)
+
+  assert state.read_r(dst, 0) == 0x00000002
+  assert state.read_r(dst, 1) == 0x00000002
