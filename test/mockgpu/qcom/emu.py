@@ -186,27 +186,28 @@ def _compile_cat2(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
 
       result = result.cast(destination_dtype).bitcast(destination_bits)
       return context.write_register(dst, result)
-    case 'ashr.b':
+    case 'ashr.b' | 'shr.b' | 'shl.b':
       if instruction.dst is None or len(instruction.srcs) != 2:
-        raise ValueError('ashr.b requires one destination and two sources')
+        raise ValueError(f'{instruction.name} requires one destination and two sources')
 
       value, shift = instruction.srcs
       if instruction.dst.kind != 'r' or not isinstance(value.value, IR3Register) or value.value.kind != 'r':
-        raise NotImplementedError('ashr.b currently requires full registers')
+        raise NotImplementedError(f'{instruction.name} currently requires full registers')
       if isinstance(shift.value, int):
-        shift_value = UOp.const(shift.value & 31, dtypes.int32)
+        shift_value = UOp.const(shift.value & 31, dtypes.uint32)
       elif isinstance(shift.value, IR3Register) and shift.value.kind == 'r':
-        shift_value = context.read_register(shift.value).bitcast(dtypes.int32)
-        shift_value = shift_value & UOp.const(31, dtypes.int32)
+        shift_value = context.read_register(shift.value) & UOp.const(31, dtypes.uint32)
       else:
-        raise NotImplementedError('ashr.b currently requires a full-register or immediate shift')
+        raise NotImplementedError(f'{instruction.name} currently requires a full-register or immediate shift')
       if instruction.sat or instruction.repeat or any(
         source.repeat or source.absolute or source.negate for source in instruction.srcs
       ):
-        raise NotImplementedError('ashr.b modifiers and repeat are not implemented')
+        raise NotImplementedError(f'{instruction.name} modifiers and repeat are not implemented')
 
-      result = context.read_register(value.value).bitcast(dtypes.int32)
-      result = result >> shift_value
+      result = context.read_register(value.value)
+      if instruction.name == 'ashr.b':
+        result, shift_value = result.bitcast(dtypes.int32), shift_value.bitcast(dtypes.int32)
+      result = result << shift_value if instruction.name == 'shl.b' else result >> shift_value
       return context.write_register(instruction.dst, result.bitcast(dtypes.uint32))
     case _:
       raise NotImplementedError(f'unsupported Cat2 instruction {instruction.name}')
