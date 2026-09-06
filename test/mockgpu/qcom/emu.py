@@ -36,9 +36,6 @@ _REGISTER_COMPONENTS = {'r': 64 * 4, 'hr': 64 * 4, 'p': 4, 'c': 256 * 4}
 _PRIVATE_FIBERS = 128
 _PRIVATE_WAVES = 16
 
-# Shared control storage: PC, pending joins, then two u64 words per fiber mask.
-_CONTROL_PC, _CONTROL_PENDING, _CONTROL_ACTIVE, _CONTROL_PARKED = 0, 1, 2, 4
-
 @dataclass(frozen=True)
 class PrivateMemory:
   """The byte-addressed A6xx private-memory permutation for one SP."""
@@ -160,11 +157,9 @@ class WaveState:
     self.check_range = check_range
     self.private_memory = private_memory
     self.wave_id = wave_id
-    self.control_buf = Buffer('CPU', _CONTROL_PARKED, dtypes.uint64).ensure_allocated()
-    self._control = self.control_buf.as_memoryview(force_zero_copy=True).cast('Q')
-    self._control.cast('B')[:] = bytes(self.control_buf.nbytes)
     self.pc = 0
     self.active = [True] * fiber_count
+    self.parked: dict[int, int] = {}  # Join PC -> waiting fiber bits.
     self.predicate_mask: list[bool] | None = None
     self.predicate_inverted = False
     self.done = False
@@ -199,46 +194,17 @@ class WaveState:
   @functools.cached_property
   def fault_buf(self): return Buffer('CPU', 2, dtypes.uint64).ensure_allocated()
 
-  def reserve_control(self, instruction_count: int):
-    size = _CONTROL_PARKED + 2 * instruction_count
-    if size <= self.control_buf.size: return
-    buffer = Buffer('CPU', size, dtypes.uint64).ensure_allocated()
-    view = buffer.as_memoryview(force_zero_copy=True)
-    view[:] = bytes(buffer.nbytes)
-    view[:self.control_buf.nbytes] = self._control.cast('B')
-    self.control_buf, self._control = buffer, view.cast('Q')
-
-  def _read_mask(self, offset: int) -> list[bool]:
-    mask = self._control[offset] | self._control[offset + 1] << 64
-    if mask == 0: return [False] * self.fiber_count
-    if mask == (1 << self.fiber_count) - 1: return [True] * self.fiber_count
-    return [bool(mask >> fiber & 1) for fiber in range(self.fiber_count)]
-
-  def _write_mask(self, offset: int, enabled: list[bool]):
-    mask = sum(int(active) << fiber for fiber, active in enumerate(enabled))
-    self._control[offset], self._control[offset + 1] = mask & dtypes.uint64.max, mask >> 64
-
   @property
-  def pc(self) -> int: return self._control[_CONTROL_PC]
-  @pc.setter
-  def pc(self, value: int): self._control[_CONTROL_PC] = value
-
-  @property
-  def active(self) -> list[bool]: return self._read_mask(_CONTROL_ACTIVE)
+  def active(self) -> list[bool]:
+    if self.active_bits == 0: return [False] * self.fiber_count
+    if self.active_bits == (1 << self.fiber_count) - 1: return [True] * self.fiber_count
+    return [bool(self.active_bits >> fiber & 1) for fiber in range(self.fiber_count)]
   @active.setter
-  def active(self, enabled: list[bool]): self._write_mask(_CONTROL_ACTIVE, enabled)
-
-  @property
-  def parked(self) -> list[tuple[int, list[bool]]]:
-    return [((offset - _CONTROL_PARKED) // 2, self._read_mask(offset))
-            for offset in range(_CONTROL_PARKED, len(self._control), 2) if self._control[offset] or self._control[offset + 1]]
+  def active(self, enabled: list[bool]): self.active_bits = sum(int(active) << fiber for fiber, active in enumerate(enabled))
 
   def _park(self, pc: int, mask: list[bool]):
-    self.reserve_control(pc + 1)
-    offset = _CONTROL_PARKED + 2 * pc
-    previous = self._read_mask(offset)
-    if any(mask) and not any(previous): self._control[_CONTROL_PENDING] += 1
-    self._write_mask(offset, [left or right for left, right in zip(previous, mask, strict=True)])
+    bits = sum(int(active) << fiber for fiber, active in enumerate(mask))
+    if bits: self.parked[pc] = self.parked.get(pc, 0) | bits
 
   @property
   def mergedregs(self): return self.layout.mergedregs
@@ -306,8 +272,7 @@ class WaveState:
 
   def prepare_mask(self) -> tuple[bool, ...]:
     # The runner mask changes only with active fibers or predicate state, not with the PC.
-    key = (self._control[_CONTROL_ACTIVE], self._control[_CONTROL_ACTIVE + 1],
-           None if self.predicate_mask is None else tuple(self.predicate_mask), self.predicate_inverted)
+    key = (self.active_bits, None if self.predicate_mask is None else tuple(self.predicate_mask), self.predicate_inverted)
     if key != self._prepared_mask:
       self._enabled = tuple(self.enabled_mask())
       self._active[:] = bytes(self._enabled) + bytes(self.wave_size - self.fiber_count)
@@ -331,12 +296,7 @@ class WaveState:
     self.predicate_inverted = False
 
   def enter(self, instruction: IR3Instruction):
-    offset = _CONTROL_PARKED + 2 * self.pc
-    if instruction.jp and offset < len(self._control) and (self._control[offset] or self._control[offset + 1]):
-      for half in range(2):
-        self._control[_CONTROL_ACTIVE + half] |= self._control[offset + half]
-        self._control[offset + half] = 0
-      self._control[_CONTROL_PENDING] -= 1
+    if instruction.jp: self.active_bits |= self.parked.pop(self.pc, 0)
 
   def target(self, offset: int, instruction_count: int) -> int:
     target = self.pc + offset
@@ -347,7 +307,7 @@ class WaveState:
     if len(condition) != self.fiber_count: raise ValueError('branch condition must cover every fiber')
     # Uniform branches change only the PC, not the active mask.
     if all(condition):
-      return target if self._control[_CONTROL_ACTIVE] or self._control[_CONTROL_ACTIVE + 1] else self.pc + 1
+      return target if self.active_bits else self.pc + 1
     if not any(condition): return self.pc + 1
     active = self.active
     taken = [enabled and branch for enabled, branch in zip(active, condition, strict=True)]
@@ -1089,7 +1049,6 @@ class IR3Program:
     return self.compiled_blocks[key]
 
   def execute(self, wave: WaveState, local_memory: Buffer | None = None, stop_at_barrier: bool = False) -> int | None:
-    wave.reserve_control(len(self.instructions))
     while wave.pc < len(self.instructions):
       instruction = self.instructions[wave.pc]
       wave.enter(instruction)
@@ -1129,15 +1088,12 @@ class IR3Program:
             raise ValueError('jump requires one immediate offset')
           next_pc = wave.target(instruction.srcs[0].value, len(self.instructions))
           # Run the earliest skipped join before continuing to the jump target.
-          if wave._control[_CONTROL_PENDING]:
-            for join_pc, mask in wave.parked:
-              if wave.pc < join_pc < next_pc:
-                wave._park(next_pc, wave.active)
-                wave.active = mask
-                wave._write_mask(_CONTROL_PARKED + 2 * join_pc, [False] * wave.fiber_count)
-                wave._control[_CONTROL_PENDING] -= 1
-                next_pc = join_pc
-                break
+          for join_pc in sorted(wave.parked):
+            if wave.pc < join_pc < next_pc:
+              wave._park(next_pc, wave.active)
+              wave.active_bits = wave.parked.pop(join_pc)
+              next_pc = join_pc
+              break
         case 'bar.g':
           if not all(wave.enabled_mask()) or wave.parked:
             raise NotImplementedError('divergent workgroup barrier is not implemented')

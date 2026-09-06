@@ -160,10 +160,8 @@ def test_jump_updates_control_state(monkeypatch):
     (2, 2, 1, {4: high}, 2, 1, {4: high}),
     (2, 7, 0, {4: high}, 4, high, {}),
   )
-  wave = WaveState(128, RegisterLayout(128))
-  wave.reserve_control(8)
   for pc, target, active, parked, expected_pc, expected_active, expected_parked in cases:
-    wave._control.cast('B')[:] = bytes(wave.control_buf.nbytes)
+    wave = WaveState(128, RegisterLayout(128))
     wave.pc = pc
     wave.set_active([bool(active >> fiber & 1) for fiber in range(128)])
     for resume, mask in parked.items(): wave._park(resume, [bool(mask >> fiber & 1) for fiber in range(128)])
@@ -181,33 +179,33 @@ def test_jump_updates_control_state(monkeypatch):
 
     assert wave.pc == expected_pc
     assert wave.active == [bool(expected_active >> fiber & 1) for fiber in range(128)]
-    assert dict(wave.parked) == {resume: [bool(mask >> fiber & 1) for fiber in range(128)] for resume, mask in expected_parked.items()}
-    assert wave._control[emu._CONTROL_PENDING] == len(expected_parked)
+    assert wave.parked == expected_parked
 
 
 @pytest.mark.parametrize('fiber_count', [4, 64, 128])
-def test_branch_changes_masks_only_on_divergence(fiber_count, monkeypatch):
+def test_branch_changes_masks_only_on_divergence(fiber_count):
+  class ObservedWave(WaveState):
+    @WaveState.active.setter
+    def active(self, mask):
+      self.mask_writes += 1
+      WaveState.active.fset(self, mask)
+    mask_writes = 0
+
   masks = ([False] * fiber_count, [True] * fiber_count,
            [fiber % 2 == 0 for fiber in range(fiber_count)], [fiber == fiber_count - 1 for fiber in range(fiber_count)])
   for active in masks:
     for condition in masks:
-      wave = WaveState(fiber_count, RegisterLayout(128))
-      wave.reserve_control(8)
+      wave = ObservedWave(fiber_count, RegisterLayout(128))
       wave.pc = 2
       wave.set_active(list(active))
       taken = [enabled and branch for enabled, branch in zip(active, condition)]
       fallthrough = [enabled and not branch for enabled, branch in zip(active, condition)]
       divergent = any(taken) and any(fallthrough)
-      writes = []
-      write_mask = wave._write_mask
-      def record_write(offset, mask):
-        writes.append(offset)
-        write_mask(offset, mask)
-      monkeypatch.setattr(wave, '_write_mask', record_write)
+      wave.mask_writes = 0
       assert wave.branch(7, list(condition)) == (7 if any(taken) and not divergent else 3)
       assert wave.active == (fallthrough if divergent else list(active))
-      assert wave.parked == ([(7, taken)] if divergent else [])
-      if not divergent: assert writes == []
+      assert wave.parked == ({7: sum(int(active) << fiber for fiber, active in enumerate(taken))} if divergent else {})
+      if not divergent: assert wave.mask_writes == 0
 
 
 @pytest.mark.parametrize('offset', [-1, 2])
@@ -268,7 +266,6 @@ def test_prepared_mask_tracks_control_and_predicate_changes(fiber_count, wave_si
   check()
   wave.end_predicate()
   check()
-  wave.reserve_control(2)
   wave._park(1, [True] * fiber_count)
   wave.pc = 1
   wave.enter(IR3Instruction(0, 'nop', (), (), jp=True))
@@ -284,15 +281,15 @@ def test_barrier_reports_current_pc_and_resumes_at_next_instruction():
   assert wave.pc == 2 and wave.done
 
 
-def test_growing_control_storage_preserves_wave_state():
+def test_parking_distant_join_preserves_wave_state():
   wave = WaveState(128, RegisterLayout(128))
   wave.pc = 3
   wave.set_active([fiber == 127 for fiber in range(128)])
   wave._park(4, [fiber == 0 for fiber in range(128)])
-  before = wave.pc, wave.active, wave.parked
-  wave.reserve_control(20)
-  assert (wave.pc, wave.active, wave.parked) == before
-  assert wave._control[emu._CONTROL_PENDING] == 1
+  before = wave.pc, wave.active
+  wave._park(2000, [fiber == 127 for fiber in range(128)])
+  assert (wave.pc, wave.active) == before
+  assert wave.parked == {4: 1, 2000: 1 << 127}
 
 
 def execute_stepwise(wave: WaveState, instructions: list[IR3Instruction]):
