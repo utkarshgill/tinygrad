@@ -202,8 +202,7 @@ class WaveState:
   @active.setter
   def active(self, enabled: list[bool]): self.active_bits = sum(int(active) << fiber for fiber, active in enumerate(enabled))
 
-  def _park(self, pc: int, mask: list[bool]):
-    bits = sum(int(active) << fiber for fiber, active in enumerate(mask))
+  def _park(self, pc: int, bits: int):
     if bits: self.parked[pc] = self.parked.get(pc, 0) | bits
 
   @property
@@ -309,14 +308,13 @@ class WaveState:
     if all(condition):
       return target if self.active_bits else self.pc + 1
     if not any(condition): return self.pc + 1
-    active = self.active
-    taken = [enabled and branch for enabled, branch in zip(active, condition, strict=True)]
-    fallthrough = [enabled and not branch for enabled, branch in zip(active, condition, strict=True)]
-    if any(taken) and any(fallthrough):
+    condition_bits = sum(int(taken) << fiber for fiber, taken in enumerate(condition))
+    taken, fallthrough = self.active_bits & condition_bits, self.active_bits & ~condition_bits
+    if taken and fallthrough:
       if target <= self.pc: raise NotImplementedError('divergent backward brao is not implemented')
       self._park(target, taken)
-      self.active = fallthrough
-    elif any(taken):
+      self.active_bits = fallthrough
+    elif taken:
       return target
     return self.pc + 1
 
@@ -1090,7 +1088,7 @@ class IR3Program:
           # Run the earliest skipped join before continuing to the jump target.
           for join_pc in sorted(wave.parked):
             if wave.pc < join_pc < next_pc:
-              wave._park(next_pc, wave.active)
+              wave._park(next_pc, wave.active_bits)
               wave.active_bits = wave.parked.pop(join_pc)
               next_pc = join_pc
               break
