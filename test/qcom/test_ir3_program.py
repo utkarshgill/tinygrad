@@ -164,7 +164,7 @@ def test_jump_updates_control_state(monkeypatch):
     wave = WaveState(128, RegisterLayout(128))
     wave.pc = pc
     wave.set_active([bool(active >> fiber & 1) for fiber in range(128)])
-    for resume, mask in parked.items(): wave._park(resume, [bool(mask >> fiber & 1) for fiber in range(128)])
+    for resume, mask in parked.items(): wave._park(resume, mask)
 
     instructions = [IR3Instruction(0, 'nop', (), ()) for _ in range(8)]
     instructions[pc] = IR3Instruction(0, 'jump', (), (IR3Source(target - pc),))
@@ -185,10 +185,9 @@ def test_jump_updates_control_state(monkeypatch):
 @pytest.mark.parametrize('fiber_count', [4, 64, 128])
 def test_branch_changes_masks_only_on_divergence(fiber_count):
   class ObservedWave(WaveState):
-    @WaveState.active.setter
-    def active(self, mask):
-      self.mask_writes += 1
-      WaveState.active.fset(self, mask)
+    def __setattr__(self, name, value):
+      if name == 'active_bits': self.mask_writes += 1
+      super().__setattr__(name, value)
     mask_writes = 0
 
   masks = ([False] * fiber_count, [True] * fiber_count,
@@ -266,7 +265,7 @@ def test_prepared_mask_tracks_control_and_predicate_changes(fiber_count, wave_si
   check()
   wave.end_predicate()
   check()
-  wave._park(1, [True] * fiber_count)
+  wave._park(1, (1 << fiber_count) - 1)
   wave.pc = 1
   wave.enter(IR3Instruction(0, 'nop', (), (), jp=True))
   check()
@@ -285,9 +284,9 @@ def test_parking_distant_join_preserves_wave_state():
   wave = WaveState(128, RegisterLayout(128))
   wave.pc = 3
   wave.set_active([fiber == 127 for fiber in range(128)])
-  wave._park(4, [fiber == 0 for fiber in range(128)])
+  wave._park(4, 1)
   before = wave.pc, wave.active
-  wave._park(2000, [fiber == 127 for fiber in range(128)])
+  wave._park(2000, 1 << 127)
   assert (wave.pc, wave.active) == before
   assert wave.parked == {4: 1, 2000: 1 << 127}
 
