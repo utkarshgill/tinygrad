@@ -3063,7 +3063,7 @@ def test_wave_starts_with_all_fibers_active():
   wave = WaveState(3, RegisterLayout(64))
   assert wave.pc == 0
   assert wave.active == [True, True, True]
-  assert wave.parked == []
+  assert wave.parked == {}
   assert not wave.done
 
 def test_inactive_fiber_cannot_write_register():
