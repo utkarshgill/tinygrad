@@ -72,6 +72,7 @@ def jit_loader(obj: bytes, base:int=0, link_libs:list[ctypes.CDLL]|None=None) ->
         if -(2**25) <= tgt-ploc-base and tgt-ploc-base <= (2**25 - 1) * 4: return instr | getbits(tgt-ploc-base, 2, 27)
         nonlocal image
         # create trampoline:         LDR x17, 8  BR x17
+        image += b'\0' * (-len(image) % 8)
         image += struct.pack("<IIQ", 0x58000051, 0xD61F0220, tgt)
         return instr | getbits(len(image)-ploc-16, 2, 27)
     raise NotImplementedError(f"Encountered unknown relocation type {r_type}")

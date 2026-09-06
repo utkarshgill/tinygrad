@@ -6,6 +6,17 @@ from tinygrad.uop.symbolic import sym
 from test.helpers import full_rewrite, to_uops_list
 from tinygrad.codegen import full_rewrite_to_sink
 
+def test_operation_search_does_not_materialize_slice(monkeypatch):
+  shared = UOp.variable('operation_search', 0, 10)
+  graph = (shared + 1) * (shared + 2)
+  expected = {node.op for node in graph.toposort()}
+  def unexpected_sort(*args, **kwargs): raise AssertionError('existence search materialized a slice')
+  monkeypatch.setattr(UOp, 'toposort', unexpected_sort)
+  for op in Ops:
+    assert graph.op_in_backward_slice_with_self(op) == (op in expected)
+  assert graph.op_in_backward_slice_with_self(Ops.INDEX, Ops.MUL)
+  assert not graph.op_in_backward_slice_with_self()
+
 simple_pm = PatternMatcher([
   (UPat.cvar('x', dtypes.weakint), lambda x: UOp.const(1.0) + UOp.const(2.0)),
   (UPat.cvar('x') + UPat.cvar('y'), lambda x,y: UOp.const(x.val+y.val)),
