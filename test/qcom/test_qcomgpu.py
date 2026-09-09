@@ -7,7 +7,7 @@ import pytest
 from tinygrad.runtime.autogen import mesa
 from tinygrad.runtime.ops_qcom import QCOMComputeQueue, pkt4_hdr, pkt7_hdr, qreg
 from test.mockgpu.qcom.qcomgpu import PM4Packet, QCOMGPU, decode_pm4
-from test.mockgpu.qcom.emu import Dispatch, DispatchedWorkgroup, PrivateMemory, RegisterLayout, execute_dispatch
+from test.mockgpu.qcom.emu import Dispatch, DispatchedWorkgroup, PrivateMemory, RegisterLayout
 from test.mockgpu.qcom.ir3 import IR3Register
 
 
@@ -389,13 +389,14 @@ def test_shader_image_rejects_reserved_size_bits():
 
 
 @pytest.mark.parametrize('demotion', [False, True])
-def test_execute_compute_shader(demotion):
+def test_execute_compute_shader(demotion, monkeypatch):
   shader = (ctypes.c_uint32 * 32)(*range(32))
   address = ctypes.addressof(shader)
   constants = (ctypes.c_uint32 * 4)(10, 20, 30, 40)
   constants_address = ctypes.addressof(constants)
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, check_range: calls.append((dispatch, check_range)))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, check_range: calls.append((dispatch, check_range)))
+  gpu = QCOMGPU()
   state_control = qreg.cp_load_state6_0(
     state_type=mesa.ST6_SHADER, state_src=mesa.SS6_INDIRECT, state_block=mesa.SB6_CS_SHADER, num_unit=1)
   constant_control = qreg.cp_load_state6_0(
@@ -440,13 +441,14 @@ def test_execute_compute_shader(demotion):
 
 
 @pytest.mark.parametrize('per_wave', [False, True])
-def test_execute_compute_carries_private_memory_registers(per_wave):
+def test_execute_compute_carries_private_memory_registers(per_wave, monkeypatch):
   shader = bytes(128)
   constants = bytes(16)
   backing = (ctypes.c_uint8 * (3 * 4096))()
   base = ctypes.addressof(backing)
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, check_range: calls.append(dispatch))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, check_range: calls.append(dispatch))
+  gpu = QCOMGPU()
   gpu.loaded_state[(mesa.SB6_CS_SHADER, mesa.ST6_SHADER)] = shader
   gpu.loaded_state[(mesa.SB6_CS_SHADER, mesa.ST6_CONSTANTS)] = constants
 
@@ -496,7 +498,7 @@ def test_pm4_private_bytes_are_visible_through_global_alias(per_wave):
                                      output_base & 0xffffffff, output_base >> 32)
   shader = (ctypes.c_uint8 * len(shader_bytes)).from_buffer_copy(shader_bytes)
   checked: list[tuple[int, int]] = []
-  gpu = QCOMGPU(check_range=lambda address, size: checked.append((address, size)), execute_shader=execute_dispatch)
+  gpu = QCOMGPU(check_range=lambda address, size: checked.append((address, size)))
 
   gpu.execute((
     pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
@@ -677,9 +679,10 @@ def test_compute_queue_emits_constant_and_private_memory_state(per_wave, constle
   assert bool(config & mesa.A6XX_SP_CS_CONST_CONFIG_ENABLED) == bool(constlen)
 
 
-def test_qcom_gpu_drops_stale_constants_when_constant_state_is_disabled():
+def test_qcom_gpu_drops_stale_constants_when_constant_state_is_disabled(monkeypatch):
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, _check_range: calls.append(dispatch.constants))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, _check_range: calls.append(dispatch.constants))
+  gpu = QCOMGPU()
   gpu.registers.update({
     mesa.REG_A6XX_SP_CS_NDRANGE_0: qreg.a6xx_sp_cs_ndrange_0(kerneldim=3),
     mesa.REG_A6XX_SP_CS_CNTL_0: qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
@@ -703,71 +706,71 @@ def test_execute_compute_shader_rejects_control_word():
     gpu.execute((pkt7_hdr(mesa.CP_EXEC_CS, 4), 1, 2, 3, 4))
 
 
-def test_execute_compute_shader_requires_executor():
+def test_execute_compute_shader_requires_configuration():
   gpu = QCOMGPU()
-  with pytest.raises(RuntimeError, match='executor is not connected'):
+  with pytest.raises(ValueError, match='compute constant configuration is not set'):
     gpu.execute((pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 2, 3, 4))
 
 
 def test_wave_size_comes_from_compute_control():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64)
-  assert gpu.wave_size() == 64
+  assert gpu.register_layout().wave_size == 64
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD128)
-  assert gpu.wave_size() == 128
+  assert gpu.register_layout().wave_size == 128
 
 def test_merged_register_mode_comes_from_compute_control():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64)
-  assert not gpu.mergedregs()
+  assert not gpu.register_layout().mergedregs
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] |= mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS
-  assert gpu.mergedregs()
+  assert gpu.register_layout().mergedregs
 
 
 def test_wave_size_requires_compute_control():
   with pytest.raises(ValueError, match='compute shader control'):
-    QCOMGPU().wave_size()
+    QCOMGPU().register_layout()
 
 
 def test_local_id_register():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=20)
-  assert gpu.local_id_register() == 5
+  assert gpu.system_value_locations() == (5, 0, 0)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc)
-  assert gpu.local_id_register() is None
+  assert gpu.system_value_locations() == (None, 0, 0)
 
 
 def test_local_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=21)
   with pytest.raises(ValueError, match='unaligned local identifier register'):
-    gpu.local_id_register()
+    gpu.system_value_locations()
 
 
 def test_workgroup_id_register():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=24)
-  assert gpu.workgroup_id_register() == 6
+  assert gpu.system_value_locations() == (0, 6, 0)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=0xfc)
-  assert gpu.workgroup_id_register() is None
+  assert gpu.system_value_locations() == (0, None, 0)
 
 
 def test_workgroup_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=25)
   with pytest.raises(ValueError, match='unaligned workgroup identifier register'):
-    gpu.workgroup_id_register()
+    gpu.system_value_locations()
 
 
 def test_workgroup_size_constant():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=28)
-  assert gpu.workgroup_size_constant() == 28
+  assert gpu.system_value_locations() == (0, 0, 28)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=0xfc)
-  assert gpu.workgroup_size_constant() is None
+  assert gpu.system_value_locations() == (0, 0, None)
 
 def test_local_memory_size():
   gpu = QCOMGPU()
@@ -798,7 +801,7 @@ def test_pm4_constant_mode_reaches_native_execution(mergedregs, monkeypatch):
 
   monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute_and_observe)
 
-  gpu = QCOMGPU(execute_shader=execute_dispatch)
+  gpu = QCOMGPU()
   gpu.execute((
     pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_NDRANGE_0, 1), qreg.a6xx_sp_cs_ndrange_0(kerneldim=3),

@@ -7,7 +7,7 @@ from tinygrad.uop.ops import UOp, PatternMatcher, UPat, Ops, GroupOp, range_str
 from tinygrad.dtype import dtypes, float_to_fp8, DType, truncate, AddrSpace
 from tinygrad.helpers import prod, Target, NUM_CPU_THREADS, getenv, OSX
 
-def is_volatile(u:UOp) -> bool: return (buf:=u.buf_uop).op is Ops.PARAM and buf.arg.volatile
+def is_volatile(u:UOp) -> bool: return (buf:=u.buf_uop).op in (Ops.PARAM, Ops.BUFFER) and buf.arg.volatile
 
 def ldt(dt:DType, count=1, ptr=False):
   if ptr: return ldt(dt, count) + "*"

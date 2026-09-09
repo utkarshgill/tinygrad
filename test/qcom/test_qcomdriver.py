@@ -5,7 +5,13 @@ from tinygrad.runtime.support.hcq import HCQBuffer
 import tinygrad.runtime.ops_qcom as ops_qcom
 from tinygrad.runtime.ops_qcom import QCOMSignal, pkt4_hdr, pkt7_hdr, qreg
 from test.mockgpu.qcom.qcomdriver import GPUAddressSpace, GPUObject, KGSLDrawContext, KGSLSubmission, QCOMDriver, _ioctl_request
-from test.mockgpu.qcom.emu import execute_dispatch
+
+@pytest.mark.parametrize('ioctl', [kgsl.IOCTL_KGSL_GPUOBJ_ALLOC, kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID])
+@pytest.mark.parametrize('changed_bit', [0, 8, 16, 30])
+def test_ioctl_rejects_malformed_request_before_reading_arguments(ioctl, changed_bit):
+  driver = QCOMDriver()
+  with pytest.raises(NotImplementedError, match='unsupported KGSL ioctl request'):
+    driver.kgsl_ioctl(_ioctl_request(ioctl) ^ (1 << changed_bit), 0, 1)
 
 def test_fault_does_not_replay_retired_submissions(monkeypatch):
   driver = QCOMDriver()
@@ -78,7 +84,7 @@ def test_create_draw_context():
   assert request.drawctxt_id == 1
   assert driver.contexts[1].owner_fd == file.fd
   assert isinstance(driver.contexts[1].gpu.check_range, GPUAddressSpace)
-  assert driver.contexts[1].gpu.execute_shader is execute_dispatch
+  assert driver.contexts[1].gpu.check_range.owner_fd == file.fd
 
 def test_set_maximum_power_constraint():
   driver = QCOMDriver()
@@ -120,6 +126,19 @@ def test_allocate_gpu_object():
   assert request.flags == flags
   assert driver.gpu_objects[1].size == 0x2000
   assert driver.gpu_objects[1].owner_fd == file.fd
+
+@pytest.mark.parametrize('size, expected', [(0, None), (1, 0x1000), (0xfffff000, 0xfffff000),
+                                           (0xfffff001, None), (0xffffffff, None), (1 << 32, None), ((1 << 64) - 1, None)])
+def test_allocate_gpu_object_validates_rounded_size_before_metadata(size, expected):
+  driver = QCOMDriver()
+  request = kgsl.struct_kgsl_gpuobj_alloc(size=size, flags=kgsl.KGSL_MEMFLAGS_USE_CPU_MAP, id=99,
+                                        metadata=1 if expected is None else 0, metadata_len=1)
+  if expected is None:
+    with pytest.raises(ValueError, match='allocation size'): driver._gpuobj_alloc(ctypes.addressof(request), 1)
+    assert not driver.gpu_objects and driver.next_object_id == 1 and request.id == 99
+  else:
+    assert driver._gpuobj_alloc(ctypes.addressof(request), 1) == 0
+    assert request.size == request.mmapsize == driver.gpu_objects[request.id].size == expected
 
 def test_allocate_gpu_object_normalizes_alignment_hint():
   driver = QCOMDriver()
@@ -430,7 +449,7 @@ def test_gpu_object_free_waits_for_inflight_drain(monkeypatch):
 
   def free_object():
     try:
-      result.append(driver.kgsl_ioctl(0x46, ctypes.addressof(free), 1))
+      result.append(driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_FREE), ctypes.addressof(free), 1))
     except BaseException as error:
       result.append(error)
     finally:
@@ -639,7 +658,7 @@ def test_wait_timestamp_timeout_preserves_blocked_cursor_and_pending_work(monkey
 
   started = time.monotonic()
   with pytest.raises(OSError) as error:
-    driver.kgsl_ioctl(0x07, ctypes.addressof(wait), 1)
+    driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
   elapsed = time.monotonic() - started
 
   assert error.value.errno == errno.ETIMEDOUT
@@ -668,7 +687,7 @@ def test_wait_timestamp_retries_until_delayed_completion(monkeypatch):
   setter = threading.Thread(target=release_later)
   setter.start()
   try:
-    driver.kgsl_ioctl(0x07, ctypes.addressof(wait), 1)
+    driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
   finally:
     released.set()
     setter.join(timeout=1)
@@ -692,7 +711,7 @@ def test_wait_timestamp_infinite_timeout_waits_for_setter(timeout, monkeypatch):
   result: list[BaseException | None] = []
 
   def wait_for_timestamp():
-    try: driver.kgsl_ioctl(0x07, ctypes.addressof(wait), 1)
+    try: driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
     except BaseException as error: result.append(error)
     else: result.append(None)
 
@@ -727,7 +746,7 @@ def test_wait_timestamp_returns_before_draining_already_retired_target(monkeypat
   driver.pending_submissions = [KGSLSubmission(1, 2, ctypes.addressof(words), ctypes.sizeof(words))]
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=1)
 
-  assert driver.kgsl_ioctl(0x07, ctypes.addressof(wait), 1) == 0
+  assert driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1) == 0
   assert calls == [] and driver.pending_submissions
 
 def test_qcom_signal_ignores_only_timeout_errors(monkeypatch):

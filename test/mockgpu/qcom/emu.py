@@ -1,17 +1,25 @@
-import contextlib, ctypes, functools, sys
+import contextlib, ctypes, functools, struct, threading
+from concurrent.futures import ThreadPoolExecutor
+
 from array import array
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+  from tinygrad.runtime.ops_cpu import CPUProgram
 
 from tinygrad import dtypes
 from tinygrad.codegen import to_program
 from tinygrad.device import Buffer, BufferSpec, Device
 from tinygrad.engine.realize import get_runtime
-from tinygrad.helpers import Context
+from tinygrad.helpers import Context, NUM_CPU_THREADS
+from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.runtime.autogen import mesa
-from tinygrad.uop.ops import AddrSpace, KernelInfo, Ops, UOp
+from tinygrad.uop.ops import AddrSpace, AxisType, KernelInfo, Ops, UOp
 from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, decode_ir3
+
+_compile_lock = threading.RLock()
 
 _BINARY_OPS = {
   'add.u': Ops.ADD,
@@ -116,7 +124,7 @@ class RegisterLayout:
   @functools.cached_property
   def buffer_specs(self):
     if self.mergedregs:
-      specs = {'gpr': (dtypes.uint16, 2 * _REGISTER_COMPONENTS['r'] * self.wave_size)}
+      specs = {'gpr': (dtypes.uint32, _REGISTER_COMPONENTS['r'] * self.wave_size)}
     else:
       specs = {
         'r': (dtypes.uint32, _REGISTER_COMPONENTS['r'] * self.wave_size),
@@ -127,7 +135,7 @@ class RegisterLayout:
     return MappingProxyType(specs)
 
   def location(self, register: IR3Register) -> tuple[str, int, int]:
-    """Register bank, first cell, and cell count; independent of host array layout."""
+    """Register bank, word index, and bit shift for a packed half register."""
     kind, number, component = register.kind, register.number, register.component
     if kind not in ('r', 'hr', 'p', 'c', 'hc'): raise ValueError(f'invalid register kind {kind}')
     if not isinstance(component, int) or not 0 <= component < 4: raise ValueError(f'invalid register component {component}')
@@ -136,10 +144,124 @@ class RegisterLayout:
     if not isinstance(number, int) or not 0 <= number < limit or kind in ('r', 'hr') and number in (61, 62):
       raise ValueError(f'invalid {kind} register number {number}')
     flat = number * 4 + component
-    if kind in ('c', 'hc'): return 'c', flat // 2 if kind == 'hc' and not self.constant_demotion else flat, 1
-    parts = 2 if self.mergedregs and kind == 'r' else 1
-    buffer = 'gpr' if self.mergedregs and kind in ('r', 'hr') else kind
-    return buffer, flat * parts, parts
+    if kind in ('c', 'hc'): return 'c', flat // 2 if kind == 'hc' and not self.constant_demotion else flat, 0
+    if self.mergedregs and kind in ('r', 'hr'):
+      return 'gpr', flat // 2 if kind == 'hr' else flat, (flat % 2) * 16 if kind == 'hr' else 0
+    return kind, flat, 0
+
+@dataclass(frozen=True)
+class Dispatch:
+  code: bytes
+  workgroup_count: tuple[int, int, int]
+  local_size: tuple[int, int, int]
+  layout: RegisterLayout
+  constants: tuple[int, ...] = ()
+  local_id_register: int | None = None
+  workgroup_id_register: int | None = None
+  workgroup_size_constant: int | None = None
+  local_memory_size: int = 32 * 1024
+  private_memory: PrivateMemory | None = None
+
+  def __post_init__(self):
+    if len(self.local_size) != 3 or any(size <= 0 for size in self.local_size): raise ValueError(f'invalid local size {self.local_size}')
+    if len(self.workgroup_count) != 3 or any(count < 0 for count in self.workgroup_count):
+      raise ValueError(f'invalid workgroup count {self.workgroup_count}')
+    if len(self.constants) > _REGISTER_COMPONENTS['c']: raise ValueError(f'too many IR3 constant words {len(self.constants)}')
+    if self.local_memory_size < 0: raise ValueError(f'invalid local memory size {self.local_memory_size}')
+    if self.private_memory is not None: self.private_memory.validate_wave(0)
+    if self.workgroup_size_constant is not None and not 0 <= self.workgroup_size_constant <= _REGISTER_COMPONENTS['c'] - 3:
+      raise ValueError(f'invalid workgroup-size constant {self.workgroup_size_constant}')
+    for register in (self.local_id_register, self.workgroup_id_register):
+      if register is not None: self.layout.location(IR3Register('r', register, 0))
+
+  @functools.cached_property
+  def program(self) -> 'IR3Program': return IR3Program.from_binary(self.code)
+
+  @functools.cached_property
+  def constant_buf(self) -> Buffer:
+    dtype, count = self.layout.buffer_specs['c']
+    buffer = Buffer('CPU', count, dtype).ensure_allocated()
+    raw = buffer.as_memoryview(force_zero_copy=True)
+    raw[:] = bytes(raw.nbytes)
+    words = raw.cast('I')
+    for index, value in enumerate(self.constants): words[index] = value & 0xffffffff
+    if self.workgroup_size_constant is not None:
+      for offset, value in enumerate(self.local_size): words[self.workgroup_size_constant + offset] = value & 0xffffffff
+    return buffer
+
+  def execute(self, check_range=None) -> None:
+    # Freeze allocation lifetimes for native accesses; plain callbacks retain host validation.
+    pin = check_range.pin() if hasattr(check_range, 'pin') else contextlib.nullcontext(None)
+    with pin as allocations:
+      ranges = None
+      if allocations is not None:
+        # Prefix maximum ends also handle duplicate or nested borrowed mappings.
+        entries: list[int] = []
+        end = 0
+        for start, stop in sorted(allocations):
+          end = max(end, stop)
+          entries.extend((start, end))
+        if not entries: entries = [0, 0]  # Empty address space: every nonempty access faults.
+        # Reuse compiled code while the number of live allocations changes within a capacity bucket.
+        capacity = 1 << (len(entries) // 2 - 1).bit_length()
+        entries.extend([2**64 - 1, 0] * (capacity - len(entries) // 2))
+        ranges = Buffer('CPU', len(entries), dtypes.uint64).ensure_allocated()
+        ranges.as_memoryview(force_zero_copy=True).cast('Q')[:] = array('Q', entries)
+
+      program, constant_buf = self.program, self.constant_buf
+      local_x, local_y, local_z = self.local_size
+      workgroup_size = local_x * local_y * local_z
+      wave_size = self.layout.wave_size
+      # Local IDs repeat unchanged in every workgroup. Prepare each wave's three component vectors once.
+      local_ids = []
+      if self.local_id_register is not None:
+        for first_fiber in range(0, workgroup_size, wave_size):
+          indices = range(first_fiber, min(first_fiber + wave_size, workgroup_size))
+          local_ids.append((array('I', (i % local_x for i in indices)),
+                            array('I', (i // local_x % local_y for i in indices)),
+                            array('I', (i // (local_x * local_y) for i in indices))))
+      group_count = self.workgroup_count[0] * self.workgroup_count[1] * self.workgroup_count[2]
+      wave_count = (workgroup_size + wave_size - 1) // wave_size
+      worker_count = min(NUM_CPU_THREADS.value, max(1, group_count)) if allocations is not None else 1
+      if self.private_memory is not None:
+        worker_count = min(worker_count, max(1, _PRIVATE_WAVES // wave_count))
+        while worker_count > 1 and self.private_memory.relative_offset(self.private_memory.per_item - 1,
+            min(wave_size, workgroup_size) - 1, worker_count * wave_count - 1) >= self.private_memory.per_sp: worker_count -= 1
+      workers = []
+      for worker in range(worker_count):
+        local_memory = Buffer('CPU', max(self.local_memory_size, 1), dtypes.uint8).ensure_allocated()
+        waves = tuple(WaveState(min(wave_size, workgroup_size - first_fiber), self.layout, constant_buf,
+                                check_range=check_range, private_memory=self.private_memory, wave_id=worker * wave_count + wave_id)
+                      for wave_id, first_fiber in enumerate(range(0, workgroup_size, wave_size)))
+        for wave in waves:
+          wave.memory_ranges = ranges
+          if self.private_memory is not None and allocations is not None:
+            wave.private_owned = any(start <= self.private_memory.base and self.private_memory.base + self.private_memory.per_sp <= stop
+                                     for start, stop in allocations)
+        workers.append((local_memory, waves))
+      def run(worker):
+        local_memory, waves = workers[worker]
+        for group in range(worker, group_count, worker_count):
+          x = group % self.workgroup_count[0]
+          y = group // self.workgroup_count[0] % self.workgroup_count[1]
+          z = group // (self.workgroup_count[0] * self.workgroup_count[1])
+          for wave_id, wave in enumerate(waves):
+            wave.pc, wave.done = 0, False
+            wave.active_bits = (1 << wave.fiber_count) - 1
+            wave.parked.clear()
+            wave.end_predicate()
+            if self.local_id_register is not None:
+              for component, values in enumerate(local_ids[wave_id]):
+                wave.write_fibers(IR3Register('r', self.local_id_register, component), values)
+            if self.workgroup_id_register is not None:
+              for component, value in enumerate((x, y, z)):
+                wave.write_fibers(IR3Register('r', self.workgroup_id_register, component), array('I', [value]) * wave.fiber_count)
+          DispatchedWorkgroup((x, y, z), waves, local_memory).execute(program)
+
+      if worker_count == 1: run(0)
+      else:
+        # Executor exit waits for every worker before pinned allocations can be released, including on faults.
+        with ThreadPoolExecutor(worker_count) as pool: list(pool.map(run, range(worker_count)))
 
 class WaveState:
   def __init__(self, fiber_count: int, layout: RegisterLayout, constant_buf: Buffer | None = None, check_range=None,
@@ -158,49 +280,35 @@ class WaveState:
     self.private_memory = private_memory
     self.wave_id = wave_id
     self.pc = 0
-    self.active = [True] * fiber_count
+    self.active_bits = (1 << fiber_count) - 1
     self.parked: dict[int, int] = {}  # Join PC -> waiting fiber bits.
-    self.predicate_mask: list[bool] | None = None
-    self.predicate_inverted = False
     self.done = False
-    self.bound_runners: dict[tuple, Callable[[], object]] = {}
+    self.bound_programs: dict[tuple, BoundProgram] = {}
     self.memory_ranges: Buffer | None = None
+    self.private_owned: bool | None = None
 
     # Borrow dispatch constants; allocate the rest for this wave.
     self.buffers: dict[str, Buffer] = {}
-    for kind, (dtype, size) in layout.buffer_specs.items():
+    specs = dict(layout.buffer_specs, active=(dtypes.uint8, layout.wave_size), cursor=(dtypes.uint64, 8),
+                 fault=(dtypes.uint64, 2), branch=(dtypes.uint64, layout.wave_size // 64))
+    for kind, (dtype, size) in specs.items():
       if kind == 'c' and constant_buf is not None:
         self.buffers[kind] = constant_buf
       else:
         self.buffers[kind] = Buffer('CPU', size, dtype).ensure_allocated()
 
     # Python and UOp runners access the same bytes, not copies.
-    self._views: dict[str, memoryview] = {}
-    for kind, buffer in self.buffers.items():
-      raw_bytes = buffer.as_memoryview(force_zero_copy=True)
-      if buffer.dtype == dtypes.uint16: self._views[kind] = raw_bytes.cast('H')  # unsigned 16-bit words
-      else: self._views[kind] = raw_bytes.cast('I')  # unsigned 32-bit words
+    formats: dict[int, Literal['B', 'H', 'I', 'Q']] = {1: 'B', 2: 'H', 4: 'I', 8: 'Q'}
+    views = {kind: buffer.as_memoryview(force_zero_copy=True).cast(formats[buffer.dtype.itemsize]) for kind, buffer in self.buffers.items()}
+    self._views = {kind: views[kind] for kind in layout.buffer_specs}
     if constant_buf is not None: self._views['c'] = self._views['c'].toreadonly()
-
-    # One mask byte per lane for the UOp runner.
-    self.active_buf = Buffer('CPU', layout.wave_size, dtypes.uint8).ensure_allocated()
-    self._active = self.active_buf.as_memoryview(force_zero_copy=True).cast('B')
-    self._prepared_mask: tuple | None = None
-    self._enabled: tuple[bool, ...] = ()
+    # Native code and Python share the wave's control words and active-lane bytes.
+    self.cursor, self._active = views['cursor'], views['active']
+    self.fault, self.branch_mask = views['fault'], views['branch']
+    self.end_predicate()
 
   @property
   def wave_size(self): return self.layout.wave_size
-
-  @functools.cached_property
-  def fault_buf(self): return Buffer('CPU', 2, dtypes.uint64).ensure_allocated()
-
-  @property
-  def active(self) -> list[bool]:
-    if self.active_bits == 0: return [False] * self.fiber_count
-    if self.active_bits == (1 << self.fiber_count) - 1: return [True] * self.fiber_count
-    return [bool(self.active_bits >> fiber & 1) for fiber in range(self.fiber_count)]
-  @active.setter
-  def active(self, enabled: list[bool]): self.active_bits = sum(int(active) << fiber for fiber, active in enumerate(enabled))
 
   def _park(self, pc: int, bits: int):
     if bits: self.parked[pc] = self.parked.get(pc, 0) | bits
@@ -208,45 +316,28 @@ class WaveState:
   @property
   def mergedregs(self): return self.layout.mergedregs
 
-  @functools.cached_property
-  def mad_scratch(self) -> Buffer:
-    return Buffer('CPU', self.fiber_count, dtypes.float32).ensure_allocated()
-
-  @functools.cached_property
-  def global_bounds_buf(self) -> Buffer:
-    return Buffer('CPU', 2, dtypes.uint64).ensure_allocated()
-
-  @functools.cached_property
-  def global_bounds(self) -> memoryview:
-    return self.global_bounds_buf.as_memoryview(force_zero_copy=True).cast('Q')
-
   def _host_location(self, register: IR3Register, fiber: int):
     if register.kind not in ('r', 'hr', 'p'): raise ValueError(f'invalid per-fiber register kind {register.kind}')
     if not 0 <= fiber < self.fiber_count: raise ValueError(f'invalid fiber {fiber}')
-    buffer, cell, parts = self.layout.location(register)
-    return self._views[buffer], cell * self.wave_size + fiber, parts
+    buffer, cell, shift = self.layout.location(register)
+    return self._views[buffer], cell * self.wave_size + fiber, shift
 
   def read_register(self, register: IR3Register, fiber: int) -> int:
-    view, index, parts = self._host_location(register, fiber)
-    return view[index] | (view[index + self.wave_size] << 16 if parts == 2 else 0)
+    view, index, shift = self._host_location(register, fiber)
+    return (view[index] >> shift) & (0xffff if register.kind == 'hr' else 0xffffffff)
 
   def write_register(self, register: IR3Register, fiber: int, value: int):
-    view, index, parts = self._host_location(register, fiber)
-    view[index] = int(bool(value)) if register.kind == 'p' else value & ((1 << (8 * view.itemsize)) - 1)
-    if parts == 2: view[index + self.wave_size] = value >> 16 & 0xffff
+    view, index, shift = self._host_location(register, fiber)
+    if register.kind == 'hr':
+      view[index] = (view[index] & ~(0xffff << shift)) | ((value & 0xffff) << shift)
+    else: view[index] = int(bool(value)) if register.kind == 'p' else value & 0xffffffff
 
   def write_fibers(self, register: IR3Register, values: array):
     """Load one full-register component across all live fibers."""
     if register.kind != 'r' or values.typecode != 'I' or len(values) != self.fiber_count:
       raise ValueError('fiber values must be one unsigned word per live fiber in a full register')
-    view, index, parts = self._host_location(register, 0)
-    if parts == 1:
-      view[index:index + self.fiber_count] = values
-    else:
-      halves = memoryview(values).cast('B').cast('H')
-      low = 0 if sys.byteorder == 'little' else 1
-      view[index:index + self.fiber_count] = halves[low::2]
-      view[index + self.wave_size:index + self.wave_size + self.fiber_count] = halves[1 - low::2]
+    view, index, _ = self._host_location(register, 0)
+    view[index:index + self.fiber_count] = values
 
   def read_c(self, register: IR3Register) -> int:
     if register.kind != 'c': raise ValueError(f'expected c register, got {register.kind}')
@@ -259,40 +350,17 @@ class WaveState:
     view = self._views[buffer]
     view[index] = value & ((1 << (8 * view.itemsize)) - 1)
 
-  def set_active(self, active: list[bool]):
-    if len(active) != self.fiber_count:
-      raise ValueError(f'active mask has {len(active)} fibers, expected {self.fiber_count}')
-    self.active = list(active)
-
   def enabled_mask(self) -> list[bool]:
-    if self.predicate_mask is None: return self.active
-    return [active and (predicate != self.predicate_inverted)
-            for active, predicate in zip(self.active, self.predicate_mask, strict=True)]
+    bits = self.active_bits & (self.cursor[6] | self.cursor[7] << 64)
+    return [bool(bits >> fiber & 1) for fiber in range(self.fiber_count)]
 
   def prepare_mask(self) -> tuple[bool, ...]:
-    # The runner mask changes only with active fibers or predicate state, not with the PC.
-    key = (self.active_bits, None if self.predicate_mask is None else tuple(self.predicate_mask), self.predicate_inverted)
-    if key != self._prepared_mask:
-      self._enabled = tuple(self.enabled_mask())
-      self._active[:] = bytes(self._enabled) + bytes(self.wave_size - self.fiber_count)
-      self._prepared_mask = key
-    return self._enabled
-
-  def read_predicate(self, register: IR3Register, inverted: bool = False) -> list[bool]:
-    if register.kind != 'p': raise ValueError(f'expected predicate register, got {register}')
-    kind, cell, _ = self.layout.location(register)
-    offset = cell * self.wave_size
-    values = self._views[kind][offset:offset + self.fiber_count]
-    return [bool(value) != inverted for value in values]
-
-  def predicate(self, inverted: bool):
-    predicate = IR3Register('p', 0, 0)
-    self.predicate_mask = self.read_predicate(predicate)
-    self.predicate_inverted = inverted
+    enabled = tuple(self.enabled_mask())
+    self._active[:] = bytes(enabled) + bytes(self.wave_size - self.fiber_count)
+    return enabled
 
   def end_predicate(self):
-    self.predicate_mask = None
-    self.predicate_inverted = False
+    self.cursor[6:8] = array('Q', (2**64 - 1, 2**64 - 1))
 
   def enter(self, instruction: IR3Instruction):
     if instruction.jp: self.active_bits |= self.parked.pop(self.pc, 0)
@@ -302,21 +370,28 @@ class WaveState:
     if not 0 <= target < instruction_count: raise ValueError(f'IR3 branch target {target} is outside the shader')
     return target
 
-  def branch(self, target: int, condition: list[bool]) -> int:
-    if len(condition) != self.fiber_count: raise ValueError('branch condition must cover every fiber')
-    # Uniform branches change only the PC, not the active mask.
-    if all(condition):
-      return target if self.active_bits else self.pc + 1
-    if not any(condition): return self.pc + 1
-    condition_bits = sum(int(taken) << fiber for fiber, taken in enumerate(condition))
+  def branch(self, target: int, condition_bits: int) -> int:
     taken, fallthrough = self.active_bits & condition_bits, self.active_bits & ~condition_bits
     if taken and fallthrough:
-      if target <= self.pc: raise NotImplementedError('divergent backward brao is not implemented')
+      # IR3 executes the earlier destination and parks fibers at the later one.
+      if target <= self.pc:
+        self._park(self.pc + 1, fallthrough)
+        self.active_bits = taken
+        return target
       self._park(target, taken)
       self.active_bits = fallthrough
     elif taken:
-      return target
+      return self.jump(target)
     return self.pc + 1
+
+  def jump(self, target: int) -> int:
+    # Any forward edge crossing an outstanding join must resume that join first.
+    for join_pc in sorted(self.parked):
+      if self.pc < join_pc < target:
+        self._park(target, self.active_bits)
+        self.active_bits = self.parked.pop(join_pc)
+        return join_pc
+    return target
 
 @dataclass
 class DispatchedWorkgroup:
@@ -337,96 +412,280 @@ class DispatchedWorkgroup:
       elif not all(wave.done for wave in self.waves):
         raise RuntimeError('IR3 wave stopped without reaching a barrier or end')
 
+class IR3Program:
+  def __init__(self, instructions):
+    self.instructions = tuple(instructions)
+
+  @staticmethod
+  @functools.cache
+  def from_binary(code: bytes):
+    return IR3Program(decode_ir3(code))
+
+  def execute(self, wave: WaveState, local_memory: Buffer | None = None, stop_at_barrier: bool = False) -> int | None:
+    key = (self, local_memory, wave.private_memory, wave.wave_id, wave.memory_ranges)
+    if key not in wave.bound_programs:
+      with _compile_lock: wave.bound_programs[key] = BoundProgram(self.instructions, wave, local_memory)
+    return wave.bound_programs[key].execute(stop_at_barrier)
+
+class BoundProgram:
+  """Wave-local pointers; instruction machine code is shared across waves."""
+  HOST, BRANCH, FAULT, JUMP = range(4)
+  def __init__(self, instructions: tuple[IR3Instruction, ...], wave: WaveState, local_memory: Buffer | None):
+    self.instructions, self.wave, self.local_memory = instructions, wave, local_memory
+    instruction_count = len(instructions)
+    self.table = Buffer('CPU', (instruction_count + 1) * ctypes.sizeof(ProgramEntry) // 8, dtypes.uint64).ensure_allocated()
+    ctypes.memset(self.table._buf.va_addr, 0, self.table.nbytes)
+    self.entries = (ProgramEntry * (instruction_count + 1)).from_address(self.table._buf.va_addr)
+    self.runners: list[InstructionRunner] = []
+    self.host: set[int] = set()
+    self.parked: set[int] = set()
+    self.boundaries = {pc for pc, instruction in enumerate(instructions) if instruction.jp}
+    self.boundaries.update(pc + instruction.srcs[-1].value for pc, instruction in enumerate(instructions)
+                           if instruction.name in ('jump', 'br', 'brao') and instruction.srcs and isinstance(instruction.srcs[-1].value, int))
+    runner, slots, self.noop = _get_program_runner(instruction_count, wave.wave_size)
+    arguments = (self.table._buf, *(wave.buffers[name]._buf for name in ('cursor', 'branch', 'fault')))
+    self.run_native = functools.partial(runner, *(arguments[slot] for slot in slots))
+
+  def _get_runner(self, instruction: IR3Instruction, following: tuple[IR3Instruction, ...] = ()) -> 'InstructionRunner':
+    wave, local_memory = self.wave, self.local_memory
+    if following: return _get_region_runner(wave.layout, (instruction,) + following)
+    memory_space = instruction.memory_space
+    range_count = wave.memory_ranges.size // 2 if memory_space == 'global' and wave.memory_ranges is not None else 0
+    local_size = local_memory.size if memory_space == 'local' and local_memory is not None else 0
+    private = wave.private_memory if memory_space == 'private' else None
+    wave_id = wave.wave_id if private is not None else 0
+    return _get_instruction_runner(wave.layout, instruction, local_size, private, wave_id, range_count)
+
+  def _prepare(self):
+    wave, local_memory = self.wave, self.local_memory
+    instruction = self.instructions[wave.pc]
+    entry = self.entries[wave.pc]
+    if instruction.name in ('br', 'brao'):
+      offset = instruction.srcs[-1].value
+      assert isinstance(offset, int)
+      entry.target = wave.target(offset, len(self.instructions))
+    memory_space = instruction.memory_space
+    host_check = wave.check_range is not None and memory_space in ('global', 'private')
+    if host_check and wave.memory_ranges is not None:
+      # An inactive private access cannot validate its owner yet; keep checking it on the host.
+      host_check = memory_space == 'private' and not any(wave.prepare_mask())
+    if instruction.memory is not None and (instruction.repeat or host_check):
+      self.host.add(wave.pc)
+      return
+    end = wave.pc + 1
+    if instruction.category in (1, 2, 3, 4):
+      while end < len(self.instructions) and end not in self.boundaries and self.instructions[end].category in (1, 2, 3, 4): end += 1
+    run = self._get_runner(instruction, self.instructions[wave.pc + 1:end])
+    arguments = _runner_arguments(run.argument_names, wave, local_memory, run.operands)
+    if run.runner.lvp or run.runner.runtimevars:
+      self.host.add(wave.pc)
+      return
+    if memory_space == 'private' and wave.check_range is not None:
+      # Dispatch pins the allocation snapshot for this execution; a borrowed backing must belong to it.
+      _check_private_owner(wave, wave.prepare_mask())
+    entry.function, entry.checked = run.runner.addr, run.reports_memory_fault
+    if instruction.name not in ('br', 'brao'): entry.target = wave.pc + run.length
+    entry.arguments[:len(arguments)] = [argument.va_addr for argument in arguments]
+    self.runners.append(run)
+    # Publish only after all validation and argument binding have succeeded.
+    entry.kind = ProgramEntry.BRANCH if instruction.name in ('br', 'brao') else ProgramEntry.CALL
+
+  def _raise_memory_fault(self, instruction: IR3Instruction):
+    wave = self.wave
+    operands = instruction.memory
+    assert operands is not None
+    fiber = wave.fault[1] - 1
+    if instruction.memory_space == 'local':
+      raise ValueError(f'{instruction.name} access is outside local memory')
+    if instruction.memory_space == 'private':
+      assert wave.private_memory is not None
+      offset = wave.read_register(operands.address, fiber) + operands.offset
+      wave.private_memory.validate_access(offset, operands.components * operands.element_bytes, fiber, wave.wave_id)
+      raise RuntimeError('private memory fault did not reproduce')
+    address = wave.read_register(operands.address, fiber) | wave.read_register(_offset_register(operands.address, 1), fiber) << 32
+    raise ValueError(f'invalid global memory access at PC {wave.pc}, fiber {fiber}: {address + operands.offset:#x}')
+
+  def execute(self, stop_at_barrier: bool = False) -> int | None:
+    wave, instruction_count = self.wave, len(self.instructions)
+    wave.prepare_mask()
+    while wave.pc < instruction_count:
+      parked = wave.parked.keys()
+      if self.parked != parked:
+        # Only changed joins need table writes; ordinary instructions never change with divergence.
+        for pc in self.parked ^ parked:
+          self.entries[pc].joining = self.instructions[pc].jp and pc in wave.parked
+        self.parked = set(parked)
+      previous_join = max((pc + 1 for pc in parked if pc < wave.pc), default=0)
+      next_join = min((pc for pc in parked if pc > wave.pc), default=instruction_count)
+      wave.cursor[:6] = array('Q', (wave.pc, 0, wave.active_bits & (2**64 - 1), wave.active_bits >> 64, previous_join, next_join))
+      self.run_native()
+      wave.pc, reason = wave.cursor[:2]
+      if wave.pc == instruction_count: break
+      instruction = self.instructions[wave.pc]
+      if reason == BoundProgram.FAULT: self._raise_memory_fault(instruction)
+      if instruction.jp and wave.pc in wave.parked:
+        wave.enter(instruction)
+        wave.prepare_mask()
+        continue
+      if reason != BoundProgram.BRANCH and (instruction.category in (1, 2, 3, 4, 6) or instruction.name in ('br', 'brao', 'predt', 'predf', 'prede')):
+        if wave.pc not in self.host:
+          with _compile_lock: self._prepare()
+          continue
+        for expanded in _expand_repeat(instruction):
+          with _compile_lock:
+            run = self._get_runner(expanded)
+            arguments = _runner_arguments(run.argument_names, wave, self.local_memory, run.operands)
+          if wave.check_range is not None:
+            if expanded.memory_space == 'global' and not run.reports_memory_fault: _check_global_memory(wave, expanded, wave.prepare_mask())
+            if expanded.memory_space == 'private': _check_private_owner(wave, wave.prepare_mask())
+          run.runner(*arguments)
+          if run.reports_memory_fault and wave.fault[0]: self._raise_memory_fault(expanded)
+        if instruction.name not in ('br', 'brao'):
+          wave.pc += 1
+          continue
+
+      next_pc = wave.pc + 1
+      match instruction.name:
+        case 'end':
+          if wave.parked: raise ValueError('IR3 shader ended with unresolved divergent fibers')
+          wave.done = True
+          wave.pc = next_pc
+          return None
+        case 'nop':
+          self.entries[wave.pc].kind = ProgramEntry.NOP
+        case 'jump':
+          if len(instruction.srcs) != 1 or not isinstance(instruction.srcs[0].value, int):
+            raise ValueError('jump requires one immediate offset')
+          target = wave.target(instruction.srcs[0].value, instruction_count)
+          if reason != BoundProgram.JUMP and target != wave.pc:
+            entry = self.entries[wave.pc]
+            entry.kind, entry.target = ProgramEntry.JUMP, target
+            continue
+          next_pc = wave.jump(target)
+          wave.prepare_mask()
+        case 'bar.g':
+          if not all(wave.enabled_mask()) or wave.parked:
+            raise NotImplementedError('divergent workgroup barrier is not implemented')
+          if stop_at_barrier:
+            barrier_pc = wave.pc
+            wave.pc = next_pc
+            return barrier_pc
+        case 'br' | 'brao':
+          condition = wave.branch_mask[0]
+          if wave.wave_size == 128: condition |= wave.branch_mask[1] << 64
+          next_pc = wave.branch(self.entries[wave.pc].target, condition)
+          wave.prepare_mask()
+        case _:
+          raise NotImplementedError(f'unsupported IR3 instruction {instruction.name}')
+      wave.pc = next_pc
+    raise ValueError('IR3 instruction stream has no end')
+
 class _IR3UOpContext:
-  def __init__(self, layout: RegisterLayout, fiber_count: int, register_kinds: tuple[str, ...],
-               memory_space: str | None = None, local_memory_size: int = 0, volatile_scratch: bool = False,
+  argument_names = ('gpr', 'r', 'hr', 'p', 'c', 'active', 'operands', 'global', 'local', 'private', 'ranges', 'fault', 'branch', 'cursor')
+
+  def __init__(self, layout: RegisterLayout, local_memory_size: int = 0,
                private_memory: PrivateMemory | None = None, wave_id: int = 0, range_count: int = 0):
-    self.layout = layout
-    self.fiber_count = fiber_count
-    self.private_memory = private_memory
-    self.wave_id = wave_id
-    if memory_space == 'private':
-      if private_memory is None: raise ValueError('private memory is not connected')
-      private_memory.validate_wave(wave_id)
-    specs = {kind: layout.buffer_specs[kind] for kind in register_kinds}
-    specs['active'] = dtypes.uint8, layout.wave_size
-    if volatile_scratch: specs['scratch'] = dtypes.float32, fiber_count
-    memory_size = (_HOST_ADDRESS_SPACE_SIZE if memory_space == 'global' else
-                   private_memory.per_sp if memory_space == 'private' and private_memory is not None else local_memory_size)
-    if memory_space is not None: specs[memory_space] = dtypes.uint8, memory_size
-    self.range_count = range_count
-    if range_count:
-      specs['ranges'] = dtypes.uint64, 2 * range_count
-      specs['fault'] = dtypes.uint64, 2
-    self.arguments = {name: UOp.param(slot, dtype, size, volatile=name == 'scratch')
-                      for slot, (name, (dtype, size)) in enumerate(specs.items())}
-    self.active = self.arguments['active']
-    self.memory = self.arguments.get(memory_space) if memory_space is not None else None
-    self.effect: UOp | None = None
-    self.fiber = UOp.range(fiber_count, 0, dtype=dtypes.int)
+    self.layout, self.fiber_count = layout, layout.wave_size
+    self.private_memory, self.wave_id, self.range_count = private_memory, wave_id, range_count
+    self.local_memory_size = local_memory_size
+    self.gpr = UOp.param(0, dtypes.uint32, 256 * layout.wave_size)
+    self.r = UOp.param(1, dtypes.uint32, 256 * layout.wave_size)
+    self.hr = UOp.param(2, dtypes.uint16, 256 * layout.wave_size)
+    self.p = UOp.param(3, dtypes.uint32, 4 * layout.wave_size)
+    self.c = UOp.param(4, dtypes.uint32, 1024)
+    self.active = UOp.param(5, dtypes.uint8, layout.wave_size)
+    self.operands = UOp.param(6, dtypes.uint64, 1)
+    self.global_memory = UOp.param(7, dtypes.uint8, _HOST_ADDRESS_SPACE_SIZE)
+    self.local_memory = UOp.param(8, dtypes.uint8, max(1, local_memory_size))
+    self.private = UOp.param(9, dtypes.uint8, private_memory.per_sp if private_memory is not None else 1)
+    self.ranges = UOp.param(10, dtypes.uint64, max(1, 2 * range_count))
+    self.fault = UOp.param(11, dtypes.uint64, 2)
+    self.branch = UOp.param(12, dtypes.uint64, layout.wave_size // 64)
+    self.cursor = UOp.param(13, dtypes.uint64, 8)
+    self.fiber = UOp.range(layout.wave_size, 0, dtype=dtypes.int)
     self.enabled = self.active.index(self.fiber).load().ne(0)
-    self.instruction_pc = 0
+    self.register_values: dict[tuple[UOp, UOp], UOp] | None = None
+    self.bindings: dict[tuple[str, int], int] = {}
+    self.temporary_count = 0
 
-  def check_global_address(self, base: UOp, offset: int, size: int) -> UOp:
+  def bind(self, kind: str, value: int) -> UOp:
+    slot = self.bindings.setdefault((kind, value), len(self.bindings))
+    return self.operands.index(slot).load()
+
+  def immediate(self, value: int | float, half: bool = False) -> UOp:
+    bits = int.from_bytes(struct.pack('<e' if half else '<f', value), 'little') if isinstance(value, float) else value & (2**64 - 1)
+    return UOp.const(bits, dtypes.uint64) if self.register_values is not None else self.bind('immediate', bits)
+
+  def compile(self, effect: UOp, name: str, length: int = 1, checked: bool = False) -> 'InstructionRunner':
+    operands = Buffer('CPU', max(1, len(self.bindings)), dtypes.uint64).ensure_allocated()
+    operands.as_memoryview(force_zero_copy=True).cast('Q')[:len(self.bindings)] = array('Q', (value for _, value in self.bindings))
+    effect = effect.substitute({self.operands: UOp.param(6, dtypes.uint64, operands.size)}, walk=True)
+    runner, slots = _compile_runner(UOp.sink(effect, arg=KernelInfo(name='ir3_' + name.replace('.', '_'))).rtag(1))
+    return InstructionRunner(runner, tuple(self.argument_names[slot] for slot in slots), operands, checked, length)
+
+  def check_global_address(self, base: UOp, offset: UOp, size: int) -> tuple[UOp, UOp, UOp]:
     """Validate every active fiber before this instruction has any effects."""
-    ranges, fault = self.arguments['ranges'], self.arguments['fault']
-    if self.effect is not None:
-      ranges, fault = ranges.after(self.effect), fault.after(self.effect)
     address = base + offset
-    no_wrap = base >= -offset if offset < 0 else base <= 2**64 - 1 - offset
+    signed_offset = offset.bitcast(dtypes.int64)
+    no_wrap = (signed_offset < 0).where(base >= -offset, base <= UOp.const(2**64 - 1, dtypes.uint64) - offset)
     no_wrap = no_wrap & (address <= 2**64 - 1 - size)
+    # Neighboring lanes usually share an allocation. Look it up once, then check each lane against it.
+    first = address.substitute({self.fiber: UOp.const(0, dtypes.int)})
+    start, stop = self.memory_range(first, UOp.const(True))
+    within = (start <= address) & (address + size <= stop)
+    if self.range_count > 1:
+      start, stop = self.memory_range(address, self.enabled & no_wrap & within.logical_not())
+      within = within | ((start <= address) & (address + size <= stop))
+    checked, active = self.check_address(within & no_wrap)
+    return address, checked, active
 
+  def memory_range(self, address: UOp, active: UOp) -> tuple[UOp, UOp]:
     # Find the last allocation starting at or before address, one index bit at a time.
+    def load(index): return self.ranges.index(index.valid(active)).load()
     selected = UOp.const(0, dtypes.int)
     for bit in reversed(range((self.range_count - 1).bit_length())):
       candidate = selected + (1 << bit)
       candidate = (candidate < self.range_count).where(candidate, self.range_count - 1)
-      selected = (ranges.index(candidate * 2).load() <= address).where(candidate, selected)
-    within = (ranges.index(0).load() <= address) & (address + size <= ranges.index(selected * 2 + 1).load()) & no_wrap
+      selected = (load(candidate * 2) <= address).where(candidate, selected)
+    return load(selected * 2), load(selected * 2 + 1)
+
+  def check_address(self, within: UOp) -> tuple[UOp, UOp]:
+    """Reject the entire instruction before any lane accesses an invalid address."""
+    fault = self.fault
     invalid = self.enabled & within.logical_not()
     checker = UOp.range(self.fiber_count, self.fiber.arg[0] + 1, dtype=dtypes.int)
     bad_fiber = invalid.where(self.fiber + 1, 0).substitute({self.fiber: checker}).reduce(checker, arg=Ops.MAX)
     failed = bad_fiber.ne(0)
-    checked = UOp.group(fault.index(0).store(failed.where(self.instruction_pc + 1, fault.index(0).load()).cast(dtypes.uint64)),
-                        fault.index(1).store(failed.where(bad_fiber.cast(dtypes.uint64), fault.index(1).load())))
-    self.effect = checked
-    self.enabled = self.active.index(self.fiber).load().ne(0) & fault.after(checked).index(0).load().eq(0)
-    return address
+    checked = UOp.group(fault.index(0).store(failed.cast(dtypes.uint64)), fault.index(1).store(bad_fiber.cast(dtypes.uint64)))
+    active = self.enabled & fault.after(checked).index(0).load().eq(0)
+    return checked, active
 
-  @property
-  def scratch(self) -> UOp | None:
-    buffer = self.arguments.get('scratch')
-    return buffer.after(self.effect) if buffer is not None and self.effect is not None else buffer
+  def temporary(self, dtype, count=1, volatile=False):
+    self.temporary_count += 1
+    return UOp.placeholder((count * self.fiber_count,), dtype, slot=self.temporary_count, addrspace=AddrSpace.REG, volatile=volatile)
 
-  def load_register(self, buffer: UOp, cell: int) -> UOp:
-    return buffer.index(cell * self.layout.wave_size + self.fiber).load()
+  def round_float(self, value: UOp) -> UOp:
+    # Preserve the result bits before another operation or a widening conversion.
+    bits = self.temporary(dtypes.uint16 if value.dtype == dtypes.float16 else dtypes.uint32, volatile=True)
+    store = bits.index(self.fiber).store(value.bitcast(bits.dtype))
+    return bits.after(store).index(self.fiber).load().bitcast(value.dtype)
 
-  def register_location(self, register: IR3Register) -> tuple[UOp, int, int]:
-    kind, cell, parts = self.layout.location(register)
-    try: buffer = self.arguments[kind]
-    except KeyError: raise ValueError(f'unsupported UOp register kind {register.kind}') from None
-    # Every instruction accesses registers after the preceding instruction's effects.
-    if self.effect is not None: buffer = buffer.after(self.effect)
-    return buffer, cell, parts
+  def register_location(self, register: IR3Register, offset: int = 0) -> tuple[UOp, UOp, int]:
+    register = _offset_register(register, offset)
+    bank, cell, shift = self.layout.location(register)
+    index = self.bind(bank, cell).cast(dtypes.int)
+    if register.kind == 'hc': shift = (register.component % 2) * 16
+    return getattr(self, bank), index if bank == 'c' else index * self.fiber_count + self.fiber, shift
 
-  def read_register(self, register: IR3Register, floating: bool = False) -> UOp:
-    buffer, cell, parts = self.register_location(register)
-    if register.kind in ('c', 'hc'):
-      value = buffer.index(cell).load()
-    else:
-      value = self.load_register(buffer, cell)
-
-    # Merged r: combine this fiber's low and high halves.
-    if parts == 2:
-      low = value.cast(dtypes.uint32)
-      high = self.load_register(buffer, cell + 1).cast(dtypes.uint32)
-      return low | (high << 16)
+  def read_register(self, register: IR3Register, floating: bool = False, offset: int = 0, after: UOp | None = None) -> UOp:
+    buffer, index, shift = self.register_location(register, offset)
+    if after is not None: buffer = buffer.after(after)
+    value = buffer.index(index).load()
+    if self.register_values is not None and register.kind in ('r', 'hr', 'p'):
+      value = self.register_values.get((buffer, index), value)
+    if register.kind == 'hr': return (value >> shift).cast(dtypes.uint16)
     if register.kind != 'hc': return value
-
-    # Packed hc: two half constants share one word.
-    if not self.layout.constant_demotion:
-      shift = (register.component & 1) * 16
-      return (value >> shift).cast(dtypes.uint16)
+    if not self.layout.constant_demotion: return (value >> shift).cast(dtypes.uint16)
 
     # Demoted hc: convert the full constant instead of unpacking it.
     if floating:
@@ -442,40 +701,50 @@ class _IR3UOpContext:
         if (kind in ('hr', 'hc')) != half or kind not in ('r', 'hr', 'c', 'hc'):
           raise ValueError(f'{register} disagrees with the encoded source width')
         return self.read_register(register, floating).cast(bits)
-      case float(value): return UOp.const(value, dtypes.float16 if half else dtypes.float32).bitcast(bits)
-      case int(value): return UOp.const(value & (0xffff if half else 0xffffffff), bits)
+      case float() | int(): return self.immediate(source.value, half).cast(bits)
       case _: raise TypeError(f'invalid IR3 source {source.value!r}')
 
-  def write_register(self, register: IR3Register, value: UOp) -> UOp:
-    if register.kind not in ('r', 'hr', 'p'): raise ValueError(f'invalid destination register {register}')
-    buffer, cell, parts = self.register_location(register)
-    active = self.enabled
-    index = cell * self.layout.wave_size + self.fiber
-    if parts == 2:
-      low_value = value.cast(dtypes.uint16)
-      high_value = (value >> 16).cast(dtypes.uint16)
-      if self.range_count:
-        low_value = active.where(low_value, buffer.index(index).load())
-        high_value = active.where(high_value, buffer.index(index + self.layout.wave_size).load())
-      low = buffer.index(index.valid(active)).store(low_value)
-      high_index = (index + self.layout.wave_size).valid(active)
-      high = buffer.index(high_index).store(high_value)
-      return UOp.sink(low, high)
-    if self.range_count: value = active.where(value, buffer.index(index).load())
-    return buffer.index(index.valid(active)).store(value)
+  def read_float(self, source: IR3Source, half: bool) -> UOp:
+    dtype = dtypes.float16 if half else dtypes.float32
+    value = self.read_source(source, half, floating=True).bitcast(dtype)
+    # Preserve constant bit patterns, including negative zero, through arithmetic simplification.
+    if self.register_values is not None and not any(node.op is Ops.LOAD for node in value.toposort()):
+      value = self.round_float(value)
+    return _apply_float_modifiers(value, source.absolute, source.negate)
 
-  def load_bytes(self, address: UOp, count: int, active: UOp) -> UOp:
-    if self.memory is None: raise RuntimeError('instruction memory is not connected')
-    memory = self.memory.after(self.effect) if self.effect is not None else self.memory
+  def write_float(self, register: IR3Register, value: UOp) -> UOp:
+    if register.kind == 'hr': value = value.cast(dtypes.float16)
+    if value.dtype == dtypes.float16 or self.register_values is not None: value = self.round_float(value)
+    dtype, bits = (dtypes.float32, dtypes.uint32) if register.kind == 'r' else (dtypes.float16, dtypes.uint16)
+    return self.write_register(register, value.cast(dtype).bitcast(bits))
+
+  def write_register(self, register: IR3Register, value: UOp, offset: int = 0,
+                     active: UOp | None = None, after: UOp | None = None) -> UOp:
+    if register.kind not in ('r', 'hr', 'p'): raise ValueError(f'invalid destination register {register}')
+    buffer, index, shift = self.register_location(register, offset)
+    if after is not None and self.register_values is None: buffer = buffer.after(after)
+    if active is None: active = self.enabled
+    old = (self.register_values.get((buffer, index), buffer.index(index).load())
+           if self.register_values is not None else buffer.index(index).load())
+    if register.kind == 'hr' and self.layout.mergedregs:
+      mask = UOp.const(0xffff, dtypes.uint32) << shift
+      value = (old & mask.bitwise_not()) | (value.cast(dtypes.uint32) << shift)
+    if self.register_values is not None:
+      self.register_values[buffer, index] = value.cast(buffer.dtype)
+      return UOp(Ops.NOOP)
+    # Bit selection preserves vector stores; WHERE(old, new) lowers to per-lane branches.
+    mask = -active.cast(buffer.dtype)
+    value = (value.cast(buffer.dtype) & mask) | (old & mask.bitwise_not())
+    return buffer.index(index).store(value)
+
+  def load_bytes(self, memory: UOp, address: UOp, count: int, active: UOp) -> UOp:
     value = UOp.const(0, dtypes.uint32)
     for byte in range(count):
       index = (address + UOp.const(byte, dtypes.uint64)).valid(active)
       value = value | (memory.index(index).load().cast(dtypes.uint32) << UOp.const(byte * 8, dtypes.uint32))
     return value
 
-  def store_bytes(self, address: UOp, value: UOp, count: int, active: UOp) -> list[UOp]:
-    if self.memory is None: raise RuntimeError('instruction memory is not connected')
-    memory = self.memory.after(self.effect) if self.effect is not None else self.memory
+  def store_bytes(self, memory: UOp, address: UOp, value: UOp, count: int, active: UOp) -> list[UOp]:
     return [memory.index((address + UOp.const(byte, dtypes.uint64)).valid(active)).store(
       (value >> UOp.const(byte * 8, dtypes.uint32)).cast(dtypes.uint8)) for byte in range(count)]
 
@@ -491,98 +760,57 @@ def _apply_float_modifiers(value: UOp, absolute: bool, negate: bool) -> UOp:
   if negate: bits = bits ^ UOp.const(sign_bit, bit_dtype)
   return bits.bitcast(value.dtype)
 
-@functools.cache
-def _compile_runner(sink: UOp):
-  # Deep instruction dependencies make recursive tuple tie-breaking expensive; keep topological ordering.
-  with Context(NOOPT=1, PROFILE=0, TUPLE_ORDER=0):
-    program = to_program(sink, Device['CPU'].renderer)
+def _compile_runner(sink: UOp, renderer=None):
+  with Context(NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES="", CAPTURE_PROCESS_REPLAY=0, PROFILE=0):
+    program = to_program(sink, renderer or Device['CPU'].renderer)
     return get_runtime('CPU', program), program.arg.globals
 
 @functools.cache
-def _compile_instructions(layout: RegisterLayout, fiber_count: int, instructions: tuple[IR3Instruction, ...],
-                          memory_space: str | None = None, local_memory_size: int = 0,
-                          private_memory: PrivateMemory | None = None, wave_id: int = 0, name: str = 'ir3',
-                          range_count: int = 0, instruction_pcs: tuple[int, ...] = ()):
-  if not instructions: raise ValueError('cannot compile an empty instruction sequence')
-  used_buffers = {layout.location(register)[0] for instruction in instructions for register in instruction.registers}
-  register_kinds = tuple(kind for kind in layout.buffer_specs if kind in used_buffers)
-  context = _IR3UOpContext(layout, fiber_count, register_kinds, memory_space, local_memory_size,
-                            volatile_scratch=any(instruction.name == 'mad.f32' for instruction in instructions),
-                            private_memory=private_memory, wave_id=wave_id, range_count=range_count)
-  for index, instruction in enumerate(instructions):
-    if range_count:
-      # Finish the preceding wave-wide effects before checking the next address.
-      # Arithmetic between accesses stays in one fiber loop.
-      if instruction.memory is not None and context.effect is not None:
-        context.effect = context.effect.end(context.fiber)
-        context.fiber = UOp.range(fiber_count, index * 2, dtype=dtypes.int)
-      context.instruction_pc = instruction_pcs[index]
-      if instruction.memory is not None:
-        fault = context.arguments['fault']
-        if context.effect is not None: fault = fault.after(context.effect)
-        context.enabled = context.active.index(context.fiber).load().ne(0) & fault.index(0).load().eq(0)
-    context.effect = _compile_instruction(context, instruction)
-  assert context.effect is not None
-  sink = UOp.sink(context.effect.end(context.fiber), arg=KernelInfo(name=name)).rtag(1)
-  runner, arg_slots = _compile_runner(sink)
-  argument_names = tuple(context.arguments)
-  return runner, tuple(argument_names[slot] for slot in arg_slots)
+def _get_instruction_runner(layout: RegisterLayout, instruction: IR3Instruction, local_memory_size: int = 0,
+                            private_memory: PrivateMemory | None = None, wave_id: int = 0, range_count: int = 0) -> 'InstructionRunner':
+  for register in instruction.registers: layout.location(register)
+  context = _IR3UOpContext(layout, local_memory_size, private_memory, wave_id, range_count)
+  effect = None
+  for offset, expanded in enumerate(_expand_repeat(instruction)):
+    component = _compile_instruction(context, expanded)
+    # Each repeat finishes before the next reads registers, including aliases.
+    lanes: tuple[UOp, ...] = (UOp.range(layout.wave_size, offset * 4, dtype=dtypes.int),)
+    # Keep sin scalar to preserve signed zero with LLVM.
+    if instruction.category in (1, 2, 3, 4) and instruction.name != 'sin':
+      # Four adjacent fibers expose 128-bit CPU vector arithmetic without unrolling the entire wave.
+      lanes = (UOp.range(layout.wave_size // 4, offset * 4, dtype=dtypes.int),
+               UOp.range(4, offset * 4 + 1, AxisType.UPCAST, dtype=dtypes.int))
+    replacements = {context.fiber: lanes[0] * 4 + lanes[1] if len(lanes) == 2 else lanes[0]}
+    if effect is not None:
+      replacements.update({node: node.after(effect) for node in component.toposort() if node.op is Ops.PARAM})
+    effect = component.substitute(replacements, walk=True)
+    if instruction.category != 0: effect = effect.end(*lanes)
+  assert effect is not None
+  return context.compile(effect, instruction.name, checked=bool(range_count) or instruction.memory_space in ('private', 'local'))
 
-def _scalar_value(instruction: IR3Instruction, values: list[UOp]) -> UOp:
-  """IR3 arithmetic on already-read values; no register or memory access."""
-  name = instruction.name
-  match name:
-    case 'cmps.f' | 'cmps.u' | 'cmps.s':
-      left, right = values
-      match instruction.condition:
-        case 'lt': return left < right
-        case 'le': return (left < right) | left.eq(right)
-        case 'gt': return right < left
-        case 'ge': return (right < left) | left.eq(right)
-        case 'eq': return left.eq(right)
-        case 'ne': return left.ne(right)
-        case _: raise ValueError(f'invalid comparison condition {instruction.condition}')
-    case 'absneg.f': return values[0]  # Source modifiers have already applied abs/neg.
-    case 'floor.f':
-      value = values[0]
-      truncated = value.alu(Ops.TRUNC)
-      # Truncation rounds toward zero; negative fractions need one more step down.
-      return (value < truncated).where(truncated - UOp.const(1.0, value.dtype), truncated)
-    case 'max.f':
-      left, right = values
-      result = (left < right).where(right, left)
-      zero = UOp.const(0.0, left.dtype)
-      bits = dtypes.uint16 if left.dtype == dtypes.float16 else dtypes.uint32
-      sign_bit = UOp.const(1 << (bits.bitsize - 1), bits)
-      # Prefer +0 over -0, and a number over NaN.
-      zero_bits = left.bitcast(bits) & right.bitcast(bits) & sign_bit
-      result = (left.eq(zero) & right.eq(zero)).where(zero_bits.bitcast(left.dtype), result)
-      return left.ne(left).where(right, right.ne(right).where(left, result))
-    case 'mull.u':
-      mask = UOp.const(0xffff, dtypes.uint32)
-      return (values[0] & mask) * (values[1] & mask)
-    case 'not.b': return values[0].alu(Ops.XOR, UOp.const(0xffffffff, dtypes.uint32))
-    case 'min.u' | 'min.s': return (values[0] < values[1]).where(values[0], values[1])
-    case 'max.u' | 'max.s': return (values[0] < values[1]).where(values[1], values[0])
-    case 'shl.b' | 'shr.b' | 'ashr.b':
-      value, amount = values
-      amount = amount & UOp.const(31, dtypes.uint32)
-      if name == 'ashr.b': value, amount = value.bitcast(dtypes.int32), amount.bitcast(dtypes.int32)
-      return value.alu(_BINARY_OPS[name], amount).bitcast(dtypes.uint32)
-    case 'absneg.s':
-      source = instruction.srcs[0]
-      bits = dtypes.uint16 if instruction.effective_src_half else dtypes.uint32
-      mask = UOp.const(bits.max, dtypes.uint32)
-      sign_bit = UOp.const(1 << (bits.bitsize - 1), dtypes.uint32)
-      value = values[0] & mask
-      if source.absolute:
-        negated = (UOp.const(0, dtypes.uint32) - value) & mask
-        value = (value & sign_bit).ne(0).where(negated, value)
-      if source.negate: value = (UOp.const(0, dtypes.uint32) - value) & mask
-      return value
-    # Elementwise subtraction lowers to ADD/NEG; raw Ops.SUB has no LLVM lowering.
-    case 'sub.u': return values[0] - values[1]
-    case _: return values[0].alu(_BINARY_OPS[name], *values[1:])
+@functools.cache
+def _get_region_runner(layout: RegisterLayout, instructions: tuple[IR3Instruction, ...]) -> 'InstructionRunner':
+  context = _IR3UOpContext(layout)
+  context.register_values = {}
+  count = 0
+  for instruction in instructions:
+    previous = dict(context.register_values)
+    try:
+      for register in instruction.registers: layout.location(register)
+      for expanded in _expand_repeat(instruction): _compile_instruction(context, expanded)
+    except (ValueError, NotImplementedError):
+      if not count: raise
+      context.register_values = previous
+      break
+    count += 1
+  lanes = ((UOp.range(layout.wave_size, 0, dtype=dtypes.int),) if any(inst.name == 'sin' for inst in instructions[:count]) else
+           (UOp.range(layout.wave_size // 4, 0, dtype=dtypes.int), UOp.range(4, 1, AxisType.UPCAST, dtype=dtypes.int)))
+  stores = [buffer.index(index).store(context.enabled.where(value, buffer.index(index).load()))
+            for (buffer, index), value in context.register_values.items()]
+  effect = UOp.group(*stores)
+  fiber = lanes[0] if len(lanes) == 1 else lanes[0] * 4 + lanes[1]
+  effect = effect.substitute({context.fiber: fiber}, walk=True).end(*lanes)
+  return context.compile(effect, 'region', count)
 
 def _compile_scalar_alu(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   name, dst, sources = instruction.name, instruction.dst, instruction.srcs
@@ -605,8 +833,6 @@ def _compile_scalar_alu(context: _IR3UOpContext, instruction: IR3Instruction) ->
     case 'cmps.f' | 'cmps.u' | 'cmps.s':
       if name != 'cmps.f' and instruction.has_source_value_modifier():
         raise NotImplementedError(f'{name} value modifiers are not implemented')
-      if instruction.condition not in ('lt', 'le', 'gt', 'ge', 'eq', 'ne'):
-        raise ValueError(f'{name} requires a valid comparison condition')
       source_dtype = dtypes.uint16 if source_half else dtypes.uint32
       if name == 'cmps.f': source_dtype = dtypes.float16 if source_half else dtypes.float32
       elif name == 'cmps.s': source_dtype = dtypes.int16 if source_half else dtypes.int32
@@ -617,23 +843,39 @@ def _compile_scalar_alu(context: _IR3UOpContext, instruction: IR3Instruction) ->
         else: value = value.cast(dtypes.int32 if name == 'cmps.s' else dtypes.uint32)
         values.append(value)
       # Comparisons write 0 or 1, including to general registers.
-      result = _scalar_value(instruction, values).cast(destination_bits)
+      left, right = values
+      match instruction.condition:
+        case 'lt': result = left < right
+        case 'le': result = (left < right) | left.eq(right)
+        case 'gt': result = right < left
+        case 'ge': result = (right < left) | left.eq(right)
+        case 'eq': result = left.eq(right)
+        case 'ne': result = left.ne(right)
+        case _: raise ValueError(f'{name} requires a valid comparison condition')
+      result = result.cast(destination_bits)
     case 'add.f' | 'max.f' | 'mul.f' | 'absneg.f' | 'floor.f':
       if dst.kind == 'p':
         raise NotImplementedError(f'{name} does not support a predicate destination')
-      source_dtype = dtypes.float16 if source_half else dtypes.float32
-      values = []
-      for source in sources:
-        value = context.read_source(source, source_half, floating=True).bitcast(source_dtype)
-        value = _apply_float_modifiers(value, source.absolute, source.negate)
-        values.append(value)
-      result = _scalar_value(instruction, values)
-      if source_half and not destination_half:
-        # Keep the half-precision rounding before widening to a full register.
-        rounded_bits = UOp.placeholder((context.fiber_count,), dtypes.uint16, slot=0, addrspace=AddrSpace.REG)
-        rounding_store = rounded_bits.index(context.fiber).store(result.bitcast(dtypes.uint16))
-        result = rounded_bits.after(rounding_store).index(context.fiber).load().bitcast(dtypes.float16)
-      result = result.cast(dtypes.float16 if destination_half else dtypes.float32).bitcast(destination_bits)
+      values = [context.read_float(source, source_half) for source in sources]
+      match name:
+        case 'absneg.f': result = values[0]  # Source modifiers have already applied abs/neg.
+        case 'floor.f':
+          value = values[0]
+          truncated = value.alu(Ops.TRUNC)
+          # Truncation rounds toward zero; negative fractions need one more step down.
+          result = (value < truncated).where(truncated - UOp.const(1.0, value.dtype), truncated)
+        case 'max.f':
+          left, right = values
+          result = (left < right).where(right, left)
+          zero = UOp.const(0.0, left.dtype)
+          bits = dtypes.uint16 if source_half else dtypes.uint32
+          sign_bit = UOp.const(1 << (bits.bitsize - 1), bits)
+          # Prefer +0 over -0, and a number over NaN.
+          zero_bits = left.bitcast(bits) & right.bitcast(bits) & sign_bit
+          result = (left.eq(zero) & right.eq(zero)).where(zero_bits.bitcast(left.dtype), result)
+          result = left.ne(left).where(right, right.ne(right).where(left, result))
+        case _: result = values[0].alu(_BINARY_OPS[name], values[1])
+      return context.write_float(dst, result)
     case 'add.u' | 'sub.u' | 'mull.u' | 'min.u' | 'max.u' | 'min.s' | 'max.s' | 'and.b' | 'or.b' | 'xor.b' | 'not.b':
       if dst.kind == 'p' and name not in ('and.b', 'or.b', 'xor.b'):
         raise NotImplementedError(f'{name} does not support a predicate destination')
@@ -650,7 +892,16 @@ def _compile_scalar_alu(context: _IR3UOpContext, instruction: IR3Instruction) ->
         values = [context.read_source(source, source_half).bitcast(source_dtype).cast(dtypes.int32) for source in sources]
       else:
         values = [context.read_source(source, source_half).cast(dtypes.uint32) for source in sources]
-      result = _scalar_value(instruction, values)
+      match name:
+        case 'mull.u':
+          mask = UOp.const(0xffff, dtypes.uint32)
+          result = (values[0] & mask) * (values[1] & mask)
+        case 'not.b': result = values[0].alu(Ops.XOR, UOp.const(0xffffffff, dtypes.uint32))
+        case 'min.u' | 'min.s': result = (values[0] < values[1]).where(values[0], values[1])
+        case 'max.u' | 'max.s': result = (values[0] < values[1]).where(values[1], values[0])
+        # Elementwise subtraction lowers to ADD/NEG; raw Ops.SUB has no LLVM lowering.
+        case 'sub.u': result = values[0] - values[1]
+        case _: result = values[0].alu(_BINARY_OPS[name], values[1])
       if name in ('add.u', 'sub.u', 'and.b', 'or.b', 'xor.b'):
         result = result & UOp.const(0xffff if source_half else 0xffffffff, dtypes.uint32)
       if dst.kind == 'p': result = result.ne(UOp.const(0, dtypes.uint32))
@@ -666,13 +917,22 @@ def _compile_scalar_alu(context: _IR3UOpContext, instruction: IR3Instruction) ->
       shift_source = sources[1].value
       if not isinstance(shift_source, int) and not (isinstance(shift_source, IR3Register) and shift_source.kind == 'r'):
         raise NotImplementedError(f'{name} currently requires a full-register or immediate shift')
-      values = [context.read_source(source, source_half).cast(dtypes.uint32) for source in sources]
-      result = _scalar_value(instruction, values)
+      value, amount = (context.read_source(source, source_half).cast(dtypes.uint32) for source in sources)
+      amount = amount & UOp.const(31, dtypes.uint32)
+      if name == 'ashr.b': value, amount = value.bitcast(dtypes.int32), amount.bitcast(dtypes.int32)
+      result = value.alu(_BINARY_OPS[name], amount).bitcast(dtypes.uint32)
     case 'absneg.s':
       if dst.kind == 'p':
         raise NotImplementedError(f'{name} does not support a predicate destination')
-      values = [context.read_source(sources[0], source_half).cast(dtypes.uint32)]
-      result = _scalar_value(instruction, values)
+      source = sources[0]
+      bits = dtypes.uint16 if source_half else dtypes.uint32
+      mask = UOp.const(bits.max, dtypes.uint32)
+      sign_bit = UOp.const(1 << (bits.bitsize - 1), dtypes.uint32)
+      result = context.read_source(source, source_half).cast(dtypes.uint32) & mask
+      if source.absolute:
+        negated = (UOp.const(0, dtypes.uint32) - result) & mask
+        result = (result & sign_bit).ne(0).where(negated, result)
+      if source.negate: result = (UOp.const(0, dtypes.uint32) - result) & mask
       if source_half and not destination_half:
         # Interpret the 16-bit result as signed before widening.
         result = result.cast(dtypes.uint16).bitcast(dtypes.int16).cast(dtypes.int32).bitcast(dtypes.uint32)
@@ -695,20 +955,9 @@ def _compile_sfu(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   destination_half = dst.kind == 'hr'
   if instruction.dst_half is not None and instruction.dst_half != destination_half:
     raise ValueError(f'{name} destination register disagrees with the encoded destination width')
-  source_dtype = dtypes.float16 if source_half else dtypes.float32
-  destination_bits = dtypes.uint16 if destination_half else dtypes.uint32
-  source = sources[0]
-  value = context.read_source(source, source_half, floating=True).bitcast(source_dtype)
-  value = _apply_float_modifiers(value, source.absolute, source.negate)
+  value = context.read_float(sources[0], source_half)
   result = value.alu(_SFU_OPS[name])
-
-  # Round at source precision before converting the destination.
-  if source_half and not destination_half:
-    rounded_bits = UOp.placeholder((context.fiber_count,), dtypes.uint16, slot=0, addrspace=AddrSpace.REG)
-    rounding_store = rounded_bits.index(context.fiber).store(result.bitcast(dtypes.uint16))
-    result = rounded_bits.after(rounding_store).index(context.fiber).load().bitcast(dtypes.float16)
-  result = result.cast(dtypes.float16 if destination_half else dtypes.float32).bitcast(destination_bits)
-  return context.write_register(dst, result)
+  return context.write_float(dst, result)
 
 def _compile_ternary_alu(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   name, dst, sources = instruction.name, instruction.dst, instruction.srcs
@@ -724,47 +973,36 @@ def _compile_ternary_alu(context: _IR3UOpContext, instruction: IR3Instruction) -
     raise NotImplementedError(f'{name} value modifiers are not implemented')
 
   source_half = instruction.effective_src_half
+  if name == 'mad.f32':
+    if source_half: raise ValueError('mad.f32 requires full-precision sources')
+    left, right, addend = (context.read_float(source, half=False) for source in sources)
+    result = context.round_float(left * right) + addend
+    if instruction.sat:
+      zero, one = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
+      result = (result < zero).where(zero, (result > one).where(one, result))
+    return context.write_float(dst, result)
+
+  required_kind = {'madsh.m16': 'r', 'sel.b16': 'hr', 'sel.b32': 'r'}.get(name)
+  if required_kind is not None and dst.kind != required_kind:
+    raise NotImplementedError(f'{name} requires a {required_kind} destination')
+  values = [context.read_source(source, source_half).cast(dtypes.uint32) for source in sources]
+  destination_bits = dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32
   match name:
-    case 'mad.f32':
-      if source_half:
-        raise ValueError('mad.f32 requires full-precision sources')
-      left, right, addend = (_apply_float_modifiers(context.read_source(source, False, floating=True).bitcast(dtypes.float32),
-                                                   source.absolute, source.negate) for source in sources)
-      product = left * right
-      # Round the product before adding; do not fuse the two operations.
-      if context.scratch is None: raise RuntimeError('mad.f32 scratch is not connected')
-      product_store = context.scratch.index(context.fiber).store(product)
-      rounded_product = context.scratch.after(product_store).index(context.fiber).load()
-      result = rounded_product + addend
-      if instruction.sat:
-        zero, one = UOp.const(0.0, dtypes.float32), UOp.const(1.0, dtypes.float32)
-        result = (result < zero).where(zero, (result > one).where(one, result))
-      result = result.cast(dtypes.float16).bitcast(dtypes.uint16) if dst.kind == 'hr' else result.bitcast(dtypes.uint32)
     case 'madsh.m16':
-      if dst.kind != 'r':
-        raise NotImplementedError(f'{name} currently requires a full-register destination')
-      low, high, addend = (context.read_source(source, source_half).cast(dtypes.uint32) for source in sources)
+      low, high, addend = values
       low = low & UOp.const(0xffff, dtypes.uint32)
       high = (high >> UOp.const(16, dtypes.uint32)) & UOp.const(0xffff, dtypes.uint32)
       result = ((low * high) << UOp.const(16, dtypes.uint32)) + addend
-      result = result.cast(dtypes.uint32)
     case 'sel.b16' | 'sel.b32':
-      if name == 'sel.b16' and dst.kind != 'hr':
-        raise NotImplementedError('sel.b16 requires a half-register destination')
-      if name == 'sel.b32' and dst.kind != 'r':
-        raise NotImplementedError(f'{name} currently requires a full-register destination')
-      true_value, condition, false_value = (context.read_source(source, source_half).cast(dtypes.uint32) for source in sources)
+      true_value, condition, false_value = values
       result = condition.ne(UOp.const(0, dtypes.uint32)).where(true_value, false_value)
-      result = result.cast(dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32)
     case 'shrg':
-      amount, value, fill = (context.read_source(source, source_half).cast(dtypes.uint32) for source in sources)
-      result_dtype = dtypes.uint16 if dst.kind == 'hr' else dtypes.uint32
-      value = value & UOp.const(result_dtype.max, dtypes.uint32)
-      amount = amount & UOp.const(result_dtype.bitsize - 1, dtypes.uint32)
+      amount, value, fill = values
+      value = value & UOp.const(destination_bits.max, dtypes.uint32)
+      amount = amount & UOp.const(destination_bits.bitsize - 1, dtypes.uint32)
       result = (value >> amount) | fill
-      result = result.cast(result_dtype)
     case _: raise AssertionError(name)
-  return context.write_register(dst, result)
+  return context.write_register(dst, result.cast(destination_bits))
 
 def _compile_move(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   name, destinations, sources = instruction.name, instruction.dsts, instruction.srcs
@@ -846,20 +1084,24 @@ def _compile_move(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
         rounded_bits = rounded.bitcast(dtypes.uint32)
         value = rounded_bits - overshot.cast(dtypes.uint32)
       case _: raise NotImplementedError(f'unsupported Cat1 instruction {name}')
+    if instruction.dst_type == mesa.TYPE_F16: value = context.round_float(value.bitcast(dtypes.float16)).bitcast(dtypes.uint16)
     values.append(value)
 
   if count == 1: return context.write_register(destinations[0], values[0])
 
   # Cat1 multi moves are architecturally parallel: all converted source
   # values must be captured before any destination alias is overwritten.
-  temporary = UOp.placeholder((len(values) * context.fiber_count,), dtypes.uint32, slot=0, addrspace=AddrSpace.REG)
+  temporary = context.temporary(dtypes.uint32, len(values))
   read_stores = [temporary.index(index * context.fiber_count + context.fiber).store(value.cast(dtypes.uint32))
                  for index, value in enumerate(values)]
   read_phase = UOp.group(*read_stores)
   outputs = [temporary.after(read_phase).index(index * context.fiber_count + context.fiber).load().cast(
                dtypes.uint16 if destination_kind == 'hr' else dtypes.uint32)
              for index in range(len(destinations))]
-  return UOp.sink(*(context.write_register(destination, value) for destination, value in zip(destinations, outputs, strict=True)))
+  stores: list[UOp] = []
+  for destination, value in zip(destinations, outputs, strict=True):
+    stores.append(context.write_register(destination, value, after=stores[-1] if stores else None))
+  return UOp.sink(*stores)
 
 def _compile_memory(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   if instruction.memory is None: raise ValueError(f'{instruction.name} has no memory operands')
@@ -868,18 +1110,36 @@ def _compile_memory(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp
   # Register address -> byte offset -> memory-space address.
   base = context.read_register(operands.address).cast(dtypes.uint64)
   if instruction.memory_space == 'global':
-    high = context.read_register(_offset_register(operands.address, 1)).cast(dtypes.uint64)
+    high = context.read_register(operands.address, offset=1).cast(dtypes.uint64)
     base = base | (high << UOp.const(32, dtypes.uint64))
-  if instruction.memory_space == 'global' and context.range_count:
-    base = context.check_global_address(base, operands.offset, operands.components * operands.element_bytes)
-  else:
-    base = base + UOp.const(operands.offset & 0xffffffffffffffff, dtypes.uint64)
-  if instruction.memory_space == 'private':
-    if context.private_memory is None: raise RuntimeError('private memory is not connected')
-    mapped = context.private_memory.relative_offset(base, context.fiber, context.wave_id)
-    if not isinstance(mapped, UOp): raise AssertionError('private UOp address did not remain symbolic')
-    base = mapped
+  offset = context.immediate(operands.offset)
+  checked = None
   active = context.enabled
+  if instruction.memory_space == 'global' and context.range_count:
+    base, checked, active = context.check_global_address(base, offset, operands.components * operands.element_bytes)
+  else:
+    base = base + offset
+  if instruction.memory_space == 'local':
+    size = operands.components * operands.element_bytes
+    within = (base <= max(0, context.local_memory_size - size)) & UOp.const(size <= context.local_memory_size)
+    checked, active = context.check_address(within)
+  if instruction.memory_space == 'private':
+    if (private := context.private_memory) is None: raise RuntimeError('private memory is not connected')
+    mapped = private.relative_offset(base, context.fiber, context.wave_id)
+    assert isinstance(mapped, UOp)
+    size = operands.components * operands.element_bytes
+    # Subtraction avoids wrapping the end address. Negative offsets are unsigned and fail this bound.
+    within = (base <= max(0, private.per_item - size)) & UOp.const(size <= private.per_item)
+    within = within & (mapped <= max(0, private.per_sp - size)) & UOp.const(size <= private.per_sp)
+    if private.per_wave: within = within & ((base & 3) + size <= 4)
+    checked, active = context.check_address(within)
+    base = mapped
+  match instruction.memory_space:
+    case 'global': memory = context.global_memory
+    case 'local': memory = context.local_memory
+    case 'private': memory = context.private
+    case _: raise ValueError(f'unsupported memory space {instruction.memory_space}')
+  if checked is not None: memory = memory.after(checked)
 
   if instruction.dst is not None:
     register = instruction.dst
@@ -887,23 +1147,47 @@ def _compile_memory(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp
     if operands.value is None: raise ValueError(f'{instruction.name} store has no value register')
     register = operands.value
 
-  stores = []
+  stores: list[UOp] = []
   for component in range(operands.components):
-    component_register = _offset_register(register, component)
     byte_address = base + UOp.const(component * operands.element_bytes, dtypes.uint64)
     if instruction.dst is not None:
-      value = context.load_bytes(byte_address, operands.element_bytes, active)
+      value = context.load_bytes(memory, byte_address, operands.element_bytes, active)
       if operands.element_bytes < 4: value = value.cast(dtypes.uint16)
-      # LLVM masked stores also need the old value to preserve inactive fibers.
-      value = active.where(value, context.read_register(component_register))
-      stores.append(context.write_register(component_register, value))
+      stores.append(context.write_register(register, value, offset=component, active=active, after=stores[-1] if stores else checked))
     else:
-      value = context.read_register(component_register)
-      stores.extend(context.store_bytes(byte_address, value, operands.element_bytes, active))
+      value = context.read_register(register, offset=component, after=checked)
+      stores.extend(context.store_bytes(memory, byte_address, value, operands.element_bytes, active))
+  return UOp.sink(*stores)
+
+def _compile_control(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
+  predicating = instruction.name in ('predt', 'predf', 'prede')
+  sources = (IR3Source(IR3Register('p', 0, 0), negate=instruction.name == 'predf'),) if predicating else instruction.srcs[:-1]
+  count = 1 if instruction.name == 'br' else 2
+  if not predicating and (instruction.name not in ('br', 'brao') or len(instruction.srcs) != count + 1):
+    raise ValueError('branch requires predicates and an offset')
+  if not predicating and not isinstance(instruction.srcs[-1].value, int): raise ValueError('branch offset must be an immediate')
+  condition = UOp.const(False, dtypes.bool)
+  for source in sources:
+    if not isinstance(source.value, IR3Register) or source.value.kind != 'p': raise ValueError('branch source must be a predicate')
+    predicate = (context.p.index(context.fiber).load() if predicating else context.read_register(source.value)).ne(0)
+    condition = condition | (predicate.logical_not() if source.negate else predicate)
+  if instruction.name == 'prede': condition = UOp.const(True)
+  stores = []
+  for word in range(context.layout.wave_size // 64):
+    lane = UOp.range(64, word + 1, dtype=dtypes.int)
+    predicate = condition.substitute({context.fiber: lane + word * 64})
+    bits = (predicate.cast(dtypes.uint64) << lane.cast(dtypes.uint64)).reduce(lane, arg=Ops.ADD)
+    stores.append(context.cursor.index(6 + word).store(bits) if predicating else context.branch.index(word).store(bits))
+  if predicating:
+    cursor = context.cursor.after(UOp.group(*stores))
+    word, bit = context.fiber // 64, (context.fiber % 64).cast(dtypes.uint64)
+    enabled = ((cursor.index(2 + word).load() & cursor.index(6 + word).load()) >> bit) & UOp.const(1, dtypes.uint64)
+    return context.active.index(context.fiber).store(enabled.cast(dtypes.uint8)).end(context.fiber)
   return UOp.sink(*stores)
 
 def _compile_instruction(context: _IR3UOpContext, instruction: IR3Instruction) -> UOp:
   match instruction.category:
+    case 0: return _compile_control(context, instruction)
     case 1: return _compile_move(context, instruction)
     case 2: return _compile_scalar_alu(context, instruction)
     case 3: return _compile_ternary_alu(context, instruction)
@@ -925,23 +1209,15 @@ def _expand_repeat(instruction: IR3Instruction) -> tuple[IR3Instruction, ...]:
     expanded.append(replace(instruction, dsts=dsts, srcs=srcs, repeat=0))
   return tuple(expanded)
 
-def _run_runner(runner, argument_names: tuple[str, ...], state: WaveState, local_memory: Buffer | None):
+def _runner_arguments(argument_names: tuple[str, ...], state: WaveState, local_memory: Buffer | None, operands: Buffer):
   # Code is shared across waves; bound pointers belong only to this wave and memory backing.
-  key = (runner, argument_names, local_memory if 'local' in argument_names else None)
-  if key in state.bound_runners:
-    state.bound_runners[key]()
-    return
-  from tinygrad.runtime.ops_cpu import CPUProgram
   arguments = []
   for name in argument_names:
     match name:
-      case 'active': arguments.append(state.active_buf._buf)
-      case 'scratch': arguments.append(state.mad_scratch._buf)
-      case 'bounds': arguments.append(state.global_bounds_buf._buf)
+      case 'operands': arguments.append(operands._buf)
       case 'ranges':
         assert state.memory_ranges is not None
         arguments.append(state.memory_ranges._buf)
-      case 'fault': arguments.append(state.fault_buf._buf)
       case 'global': arguments.append(_global_memory_buffer()._buf)
       case 'local':
         if local_memory is None: raise RuntimeError('local memory is not connected')
@@ -950,180 +1226,64 @@ def _run_runner(runner, argument_names: tuple[str, ...], state: WaveState, local
         if state.private_memory is None: raise RuntimeError('private memory is not connected')
         arguments.append(state.private_memory.buffer._buf)
       case _: arguments.append(state.buffers[name]._buf)
-  if isinstance(runner, CPUProgram) and not runner.lvp and not runner.runtimevars:
-    # These UOp bodies take pointers only. Bind the native ABI once, not at every IR3 loop iteration.
-    call = functools.partial(runner.fxn, *(ctypes.c_uint64(buffer.va_addr) for buffer in arguments))
-  else:
-    call = functools.partial(runner, *arguments)
-  state.bound_runners[key] = call
-  call()
+  return arguments
+
+@dataclass(frozen=True)
+class InstructionRunner:
+  runner: 'CPUProgram'
+  argument_names: tuple[str, ...]
+  operands: Buffer
+  reports_memory_fault: bool
+  length: int = 1
+
+class ProgramEntry(ctypes.Structure):
+  """Prepared CPU calls and control flow, not a second IR3 encoding."""
+  HOST, CALL, BRANCH, JUMP, NOP = range(5)
+  _fields_ = [('function', ctypes.c_uint64), ('target', ctypes.c_uint64), ('kind', ctypes.c_uint64),
+              ('joining', ctypes.c_uint64), ('checked', ctypes.c_uint64),
+              ('arguments', ctypes.c_uint64 * len(_IR3UOpContext.argument_names))]
 
 @functools.cache
-def _get_global_bounds_runner(layout: RegisterLayout, fiber_count: int, address: IR3Register):
-  kind = layout.location(address)[0]
-  context = _IR3UOpContext(layout, fiber_count, (kind,))
-  output = UOp.param(2, dtypes.uint64, 2)
-  # The fiber dependency keeps accumulator loads inside the loop.
-  initial = UOp.group(*(output.index(i).store(UOp.const(value, dtypes.uint64))
-                        for i, value in enumerate((2**64 - 1, 0))))
-  accum = output.after(initial, context.fiber)
-  low = context.read_register(address).cast(dtypes.uint64)
-  high = context.read_register(_offset_register(address, 1)).cast(dtypes.uint64)
-  base = low | (high << 32)
-  enabled = context.active.index(context.fiber).load().ne(0)
-  minimum, maximum = (accum.index(i).load() for i in range(2))
-  values = (
-    enabled.where((base < minimum).where(base, minimum), minimum),
-    enabled.where((maximum < base).where(base, maximum), maximum),
-  )
-  store = UOp.group(*(accum.index(i).store(value) for i, value in enumerate(values)))
-  sink = UOp.sink(store.end(context.fiber), arg=KernelInfo(name='ir3_global_bounds')).rtag(1)
-  runner, arg_slots = _compile_runner(sink)
-  return runner, arg_slots, kind
+def _get_program_runner(instruction_count: int, wave_size: int):
+  # Like tinygrad's CPU worker, the sequencer uses Clang's existing indirect CALL lowering.
+  renderer = ClangRenderer(replace(Device['CPU'].renderer.target, renderer='CLANG'))
+  noop, _ = _compile_runner(UOp.sink(UOp(Ops.NOOP), arg=KernelInfo(name='ir3_noop')).rtag(1), renderer)
+  words = ctypes.sizeof(ProgramEntry) // 8
+  table = UOp.param(0, dtypes.uint64, (instruction_count + 1) * words)
+  cursor = UOp.param(1, dtypes.uint64, 8)
+  branch = UOp.param(2, dtypes.uint64, wave_size // 64)
+  fault = UOp.param(3, dtypes.uint64, 2)
+  loop = UOp.loop(0)
+  pc = cursor.after(loop)[0].load()
+  entry = {field[0]: table.after(loop).index(pc * words + getattr(ProgramEntry, field[0]).offset // 8).load()
+           for field in ProgramEntry._fields_ if field[0] != 'arguments'}
+  kind = entry['kind']
+  previous_join, next_join = cursor.after(loop)[4].load(), cursor.after(loop)[5].load()
+  ready = kind.ne(ProgramEntry.HOST) & entry['joining'].eq(0) & (pc < next_join)
+  function = (ready & entry['function'].ne(0)).where(entry['function'], UOp.const(noop.addr, dtypes.uint64))
+  arguments = [table.after(loop).index(pc * words + ProgramEntry.arguments.offset // 8 + slot).load()
+               for slot in range(len(_IR3UOpContext.argument_names))]
+  call = function.call(*arguments, ret_dtype=dtypes.void)
 
-class IR3Program:
-  def __init__(self, instructions):
-    self.instructions = tuple(instructions)
-    self.compiled_blocks = {}
+  # Uniform branches stay in compiled execution. A split or a crossed join returns to the wave scheduler.
+  taken, fallthrough = UOp.const(0, dtypes.uint64), UOp.const(0, dtypes.uint64)
+  for word in range(wave_size // 64):
+    active = cursor.after(call)[2 + word].load()
+    condition = branch.after(call)[word].load()
+    taken, fallthrough = taken | (active & condition), fallthrough | (active & condition.bitwise_not())
+  branching = kind.eq(ProgramEntry.BRANCH)
+  next_pc = (kind.eq(ProgramEntry.CALL) | kind.eq(ProgramEntry.JUMP) | (branching & taken.ne(0))).where(entry['target'], pc + 1)
+  # Stay inside the current interval of parked PCs. Re-entering after a backward edge refreshes its bounds.
+  crossed = ((pc < next_join) & (next_join < next_pc)) | (next_pc < previous_join)
+  split = branching & taken.ne(0) & fallthrough.ne(0)
+  failed = entry['checked'].ne(0) & fault.after(call)[0].load().ne(0)
+  stopped = ready.logical_not() | crossed | split | failed
+  reason = ready.where(failed.where(BoundProgram.FAULT, branching.where(BoundProgram.BRANCH,
+    crossed.where(BoundProgram.JUMP, BoundProgram.HOST))), BoundProgram.HOST).cast(dtypes.uint64)
+  stores = UOp.group(cursor.after(call)[0].store(stopped.where(pc, next_pc)), cursor.after(call)[1].store(reason))
+  runner, names = _compile_runner(UOp.sink(stores.end(loop, stopped.logical_not()), arg=KernelInfo(name='ir3_execute')).rtag(1), renderer)
+  return runner, names, noop
 
-  @staticmethod
-  @functools.cache
-  def from_binary(code: bytes):
-    return IR3Program(decode_ir3(code))
-
-  def _get_block(self, wave: WaveState, local_memory: Buffer | None):
-    start, layout, fiber_count = wave.pc, wave.layout, wave.fiber_count
-    memory_space = self.instructions[start].memory_space
-    range_count = wave.memory_ranges.size // 2 if wave.memory_ranges is not None else 0
-    if range_count and memory_space in (None, 'global'): memory_space = 'global'
-    else: range_count = 0
-    local_memory_size = local_memory.size if memory_space == 'local' and local_memory is not None else 0
-    private_memory = wave.private_memory if memory_space == 'private' else None
-    wave_id = wave.wave_id if private_memory is not None else 0
-    key = (start, layout, fiber_count, local_memory_size, private_memory, wave_id, range_count)
-    if key in self.compiled_blocks: return self.compiled_blocks[key]
-
-    first = self.instructions[start]
-    if first.memory is not None and first.repeat and not range_count:
-      for register in first.registers: layout.location(register)
-      # A repeated load can overwrite its own address. Check each repetition after the previous one runs.
-      blocks = tuple((*_compile_instructions(layout, fiber_count, (expanded,), memory_space=memory_space,
-                      local_memory_size=local_memory_size, private_memory=private_memory, wave_id=wave_id), expanded)
-                     for expanded in _expand_repeat(first))
-      self.compiled_blocks[key] = blocks, 1
-      return self.compiled_blocks[key]
-
-    block_length = 0
-    expanded_instructions: list[IR3Instruction] = []
-    instruction_pcs = []
-    for index in range(start, len(self.instructions)):
-      instruction = self.instructions[index]
-      if index != start and instruction.jp: break
-      if range_count:
-        if instruction.name == 'nop':
-          block_length += 1
-          continue
-        if instruction.memory is not None:
-          if instruction.category != 6 or instruction.memory_space != 'global': break
-        elif instruction.category not in (1, 2, 3, 4): break
-      elif index == start:
-        if instruction.memory is not None:
-          if instruction.category != 6 or instruction.repeat != 0: break
-        elif instruction.category not in (1, 2, 3, 4): break
-      elif instruction.category not in (1, 2, 3, 4) or instruction.memory is not None: break
-      for register in instruction.registers: layout.location(register)
-      expanded = _expand_repeat(instruction)
-      expanded_instructions.extend(expanded)
-      instruction_pcs.extend([index] * len(expanded))
-      block_length += 1
-    assert block_length
-
-    runner, argument_names = _compile_instructions(layout, fiber_count, tuple(expanded_instructions),
-                                                   memory_space=memory_space, local_memory_size=local_memory_size,
-                                                   private_memory=private_memory, wave_id=wave_id,
-                                                   name=f'ir3_block_{start}', range_count=range_count,
-                                                   instruction_pcs=tuple(instruction_pcs))
-    self.compiled_blocks[key] = ((runner, argument_names, first),), block_length
-    return self.compiled_blocks[key]
-
-  def execute(self, wave: WaveState, local_memory: Buffer | None = None, stop_at_barrier: bool = False) -> int | None:
-    while wave.pc < len(self.instructions):
-      instruction = self.instructions[wave.pc]
-      wave.enter(instruction)
-      memory_block = instruction.category == 6 and instruction.memory is not None
-      alu_block = instruction.category in (1, 2, 3, 4) and instruction.memory is None
-      if memory_block or alu_block:
-        blocks, block_length = self._get_block(wave, local_memory)
-        enabled = wave.prepare_mask()
-        for runner, argument_names, first in blocks:
-          checked = 'fault' in argument_names
-          if checked:
-            wave.fault_buf.as_memoryview(force_zero_copy=True).cast('B')[:] = bytes(wave.fault_buf.nbytes)
-          elif first.memory is not None: _check_memory(wave, first, enabled, local_memory)
-          _run_runner(runner, argument_names, wave, local_memory)
-          if checked:
-            fault_pc, fault_fiber = wave.fault_buf.as_memoryview(force_zero_copy=True).cast('Q')
-            if fault_pc:
-              wave.pc = fault_pc - 1
-              operands = self.instructions[wave.pc].memory
-              assert operands is not None
-              fiber = fault_fiber - 1
-              address = wave.read_register(operands.address, fiber) | wave.read_register(_offset_register(operands.address, 1), fiber) << 32
-              raise ValueError(f'invalid global memory access at PC {wave.pc}, fiber {fiber}: {address + operands.offset:#x}')
-        wave.pc += block_length
-        continue
-
-      next_pc = wave.pc + 1
-      match instruction.name:
-        case 'end':
-          if wave.parked: raise ValueError('IR3 shader ended with unresolved divergent fibers')
-          wave.done = True
-          wave.pc = next_pc
-          return None
-        case 'nop': pass
-        case 'jump':
-          if len(instruction.srcs) != 1 or not isinstance(instruction.srcs[0].value, int):
-            raise ValueError('jump requires one immediate offset')
-          next_pc = wave.target(instruction.srcs[0].value, len(self.instructions))
-          # Run the earliest skipped join before continuing to the jump target.
-          for join_pc in sorted(wave.parked):
-            if wave.pc < join_pc < next_pc:
-              wave._park(next_pc, wave.active_bits)
-              wave.active_bits = wave.parked.pop(join_pc)
-              next_pc = join_pc
-              break
-        case 'bar.g':
-          if not all(wave.enabled_mask()) or wave.parked:
-            raise NotImplementedError('divergent workgroup barrier is not implemented')
-          if stop_at_barrier:
-            barrier_pc = wave.pc
-            wave.pc = next_pc
-            return barrier_pc
-        case 'predt' | 'predf':
-          wave.predicate(instruction.name == 'predf')
-        case 'prede':
-          wave.end_predicate()
-        case 'br':
-          if len(instruction.srcs) != 2: raise ValueError('br requires one predicate and one offset')
-          predicate, offset = instruction.srcs
-          if not isinstance(predicate.value, IR3Register) or predicate.value.kind != 'p' or not isinstance(offset.value, int):
-            raise ValueError('invalid br operands')
-          condition = wave.read_predicate(predicate.value, predicate.negate)
-          next_pc = wave.branch(wave.target(offset.value, len(self.instructions)), condition)
-        case 'brao':
-          if len(instruction.srcs) != 3: raise ValueError('brao requires two predicates and one offset')
-          first, second, offset = instruction.srcs
-          if not isinstance(first.value, IR3Register) or first.value.kind != 'p' or \
-             not isinstance(second.value, IR3Register) or second.value.kind != 'p' or not isinstance(offset.value, int):
-            raise ValueError('invalid brao operands')
-          first_mask = wave.read_predicate(first.value, first.negate)
-          second_mask = wave.read_predicate(second.value, second.negate)
-          condition = [first or second for first, second in zip(first_mask, second_mask, strict=True)]
-          next_pc = wave.branch(wave.target(offset.value, len(self.instructions)), condition)
-        case _:
-          raise NotImplementedError(f'unsupported IR3 instruction {instruction.name}')
-      wave.pc = next_pc
-    raise ValueError('IR3 instruction stream has no end')
 
 @functools.cache
 def _global_memory_buffer() -> Buffer:
@@ -1134,28 +1294,12 @@ def _check_global_memory(state: WaveState, expanded: IR3Instruction, enabled: li
   operands = expanded.memory
   assert operands is not None
   access_size = operands.components * operands.element_bytes
-  runner, arg_slots, kind = _get_global_bounds_runner(state.layout, state.fiber_count, operands.address)
-  names = (kind, 'active', 'bounds')
-  _run_runner(runner, tuple(names[slot] for slot in arg_slots), state, None)
-  minimum, maximum = state.global_bounds
-  # Add the shared signed offset in Python, where overflow cannot wrap.
-  minimum, maximum = minimum + operands.offset, maximum + operands.offset
-  # Most waves access one allocation. Validate that envelope in one call;
-  # scattered accesses crossing allocation boundaries still need per-fiber checks.
-  if 0 <= minimum <= maximum <= 2**64 - access_size:
-    try:
-      state.check_range(minimum, maximum - minimum + access_size)
-      return
-    except ValueError: pass
-
-  address_view, address_index, address_parts = state._host_location(operands.address, 0)
-  high_view, high_index, high_parts = state._host_location(_offset_register(operands.address, 1), 0)
+  address_view, address_index, _ = state._host_location(operands.address, 0)
+  high_view, high_index, _ = state._host_location(_offset_register(operands.address, 1), 0)
   for fiber, active in enumerate(enabled):
     if not active: continue
     low = address_view[address_index + fiber]
-    if address_parts == 2: low |= address_view[address_index + state.wave_size + fiber] << 16
     high = high_view[high_index + fiber]
-    if high_parts == 2: high |= high_view[high_index + state.wave_size + fiber] << 16
     base = low | high << 32
     try:
       if not 0 <= base + operands.offset <= 2**64 - access_size: raise ValueError('global address exceeds 64-bit address space')
@@ -1165,128 +1309,8 @@ def _check_global_memory(state: WaveState, expanded: IR3Instruction, enabled: li
                        f'low={low:#x}, high={high:#x}, offset={operands.offset:#x}, mergedregs={state.mergedregs}; '
                        f'{expanded!r}') from error
 
-def _check_memory(state: WaveState, expanded: IR3Instruction, enabled: list[bool] | tuple[bool, ...], local_memory: Buffer | None):
-  operands = expanded.memory
-  assert operands is not None
-  if expanded.memory_space == 'global' and state.check_range is not None:
-    _check_global_memory(state, expanded, enabled)
-  if expanded.memory_space == 'local':
-    if local_memory is None: raise RuntimeError('local memory is not connected')
-    address_view, address_index, address_parts = state._host_location(operands.address, 0)
-    access_size = operands.components * operands.element_bytes
-    for fiber, active in enumerate(enabled):
-      if not active: continue
-      start = address_view[address_index + fiber]
-      if address_parts == 2: start |= address_view[address_index + state.wave_size + fiber] << 16
-      start += operands.offset
-      if start < 0 or start + access_size > local_memory.size:
-        raise ValueError(f'{expanded.name} access is outside local memory')
-  if expanded.memory_space == 'private':
-    if state.private_memory is None: raise RuntimeError('private memory is not connected')
-    if state.check_range is not None and any(enabled):
-      state.check_range(state.private_memory.base, state.private_memory.per_sp)
-    address_view, address_index, address_parts = state._host_location(operands.address, 0)
-    access_size = operands.components * operands.element_bytes
-    for fiber, active in enumerate(enabled):
-      if not active: continue
-      offset = address_view[address_index + fiber]
-      if address_parts == 2: offset |= address_view[address_index + state.wave_size + fiber] << 16
-      offset += operands.offset
-      try: state.private_memory.validate_access(offset, access_size, fiber, state.wave_id)
-      except (NotImplementedError, ValueError) as error:
-        raise type(error)(f'{expanded.name} fiber {fiber} uses invalid private address from {operands.address}: '
-                         f'offset={offset:#x}, wave={state.wave_id}, mergedregs={state.mergedregs}; {error}; {expanded!r}') from error
-
-@dataclass(frozen=True)
-class Dispatch:
-  code: bytes
-  workgroup_count: tuple[int, int, int]
-  local_size: tuple[int, int, int]
-  layout: RegisterLayout
-  constants: tuple[int, ...] = ()
-  local_id_register: int | None = None
-  workgroup_id_register: int | None = None
-  workgroup_size_constant: int | None = None
-  local_memory_size: int = 32 * 1024
-  private_memory: PrivateMemory | None = None
-
-  def __post_init__(self):
-    if len(self.local_size) != 3 or any(size <= 0 for size in self.local_size): raise ValueError(f'invalid local size {self.local_size}')
-    if len(self.workgroup_count) != 3 or any(count < 0 for count in self.workgroup_count):
-      raise ValueError(f'invalid workgroup count {self.workgroup_count}')
-    if len(self.constants) > _REGISTER_COMPONENTS['c']: raise ValueError(f'too many IR3 constant words {len(self.constants)}')
-    if self.local_memory_size < 0: raise ValueError(f'invalid local memory size {self.local_memory_size}')
-    if self.private_memory is not None: self.private_memory.validate_wave(0)
-    if self.workgroup_size_constant is not None and not 0 <= self.workgroup_size_constant <= _REGISTER_COMPONENTS['c'] - 3:
-      raise ValueError(f'invalid workgroup-size constant {self.workgroup_size_constant}')
-    for register in (self.local_id_register, self.workgroup_id_register):
-      if register is not None: self.layout.location(IR3Register('r', register, 0))
-
-  @functools.cached_property
-  def program(self) -> IR3Program: return IR3Program.from_binary(self.code)
-
-  @functools.cached_property
-  def constant_buf(self) -> Buffer:
-    dtype, count = self.layout.buffer_specs['c']
-    buffer = Buffer('CPU', count, dtype).ensure_allocated()
-    raw = buffer.as_memoryview(force_zero_copy=True)
-    raw[:] = bytes(raw.nbytes)
-    words = raw.cast('I')
-    for index, value in enumerate(self.constants): words[index] = value & 0xffffffff
-    if self.workgroup_size_constant is not None:
-      for offset, value in enumerate(self.local_size): words[self.workgroup_size_constant + offset] = value & 0xffffffff
-    return buffer
-
-def execute_dispatch(dispatch: Dispatch, check_range=None) -> None:
-  # Freeze allocation lifetimes for native accesses; plain callbacks retain host validation.
-  pin = check_range.pin() if hasattr(check_range, 'pin') else contextlib.nullcontext(None)
-  with pin as allocations:
-    ranges = None
-    if allocations is not None:
-      # Prefix maximum ends also handle duplicate or nested borrowed mappings.
-      entries: list[int] = []
-      end = 0
-      for start, stop in sorted(allocations):
-        end = max(end, stop)
-        entries.extend((start, end))
-      if not entries: entries = [0, 0]  # Empty address space: every nonempty access faults.
-      # Reuse compiled code while the number of live allocations changes within a capacity bucket.
-      capacity = 1 << (len(entries) // 2 - 1).bit_length()
-      entries.extend([2**64 - 1, 0] * (capacity - len(entries) // 2))
-      ranges = Buffer('CPU', len(entries), dtypes.uint64).ensure_allocated()
-      ranges.as_memoryview(force_zero_copy=True).cast('Q')[:] = array('Q', entries)
-    _execute_workgroups(dispatch, check_range, ranges)
-
-def _execute_workgroups(dispatch: Dispatch, check_range, ranges: Buffer | None) -> None:
-  program, constant_buf = dispatch.program, dispatch.constant_buf
-  local_x, local_y, local_z = dispatch.local_size
-  workgroup_size = local_x * local_y * local_z
-  wave_size = dispatch.layout.wave_size
-  # Local IDs repeat unchanged in every workgroup. Prepare each wave's three component vectors once.
-  local_ids = []
-  if dispatch.local_id_register is not None:
-    for first_fiber in range(0, workgroup_size, wave_size):
-      indices = range(first_fiber, min(first_fiber + wave_size, workgroup_size))
-      local_ids.append((array('I', (i % local_x for i in indices)),
-                        array('I', (i // local_x % local_y for i in indices)),
-                        array('I', (i // (local_x * local_y) for i in indices))))
-  for z in range(dispatch.workgroup_count[2]):
-    for y in range(dispatch.workgroup_count[1]):
-      for x in range(dispatch.workgroup_count[0]):
-        local_memory = Buffer('CPU', max(dispatch.local_memory_size, 1), dtypes.uint8).ensure_allocated()
-        waves = []
-        # Model one SP (SP0); serialized workgroups reuse its local wave slots.
-        for wave_id, first_fiber in enumerate(range(0, workgroup_size, wave_size)):
-          wave = WaveState(min(wave_size, workgroup_size - first_fiber), dispatch.layout, constant_buf,
-                           check_range=check_range, private_memory=dispatch.private_memory, wave_id=wave_id)
-          wave.memory_ranges = ranges
-          if dispatch.local_id_register is not None:
-            for component, values in enumerate(local_ids[wave_id]):
-              wave.write_fibers(IR3Register('r', dispatch.local_id_register, component), values)
-          if dispatch.workgroup_id_register is not None:
-            for component, value in enumerate((x, y, z)):
-              wave.write_fibers(IR3Register('r', dispatch.workgroup_id_register, component), array('I', [value]) * wave.fiber_count)
-          waves.append(wave)
-
-        workgroup = DispatchedWorkgroup((x, y, z), tuple(waves), local_memory)
-        workgroup.execute(program)
+def _check_private_owner(state: WaveState, enabled: list[bool] | tuple[bool, ...]):
+  assert state.private_memory is not None and state.check_range is not None
+  if not any(enabled): return
+  if state.private_owned is False: raise ValueError('private backing is not owned')
+  if state.private_owned is None: state.check_range(state.private_memory.base, state.private_memory.per_sp)

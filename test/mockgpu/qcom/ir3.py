@@ -258,47 +258,6 @@ def _decode_cat0(word: int) -> IR3Instruction:
                     for slot in range(1, count + 1)) + (IR3Source(fields['IMMED']),)
   return IR3Instruction(0, name, (), sources, sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']), repeat=repeat)
 
-def _decode_cat6(word: int) -> IR3Instruction:
-  form, fields = _match_form(word, _CAT6_FORMS)
-  value_type = fields['TYPE']
-  types = {mesa.TYPE_F16: 'f16', mesa.TYPE_U16: 'u16', mesa.TYPE_U8: 'u8', mesa.TYPE_U32: 'u32'}
-  if value_type not in types:
-    raise NotImplementedError(f'unsupported {form} type {value_type}')
-  name = f'{form}.{types[value_type]}'
-  if name not in _MEMORY_FORMS:
-    raise NotImplementedError(f'unsupported {form} type {value_type}')
-  _, is_load, element_bytes = _MEMORY_FORMS[name]
-  half = element_bytes < 4
-
-  match form:
-    case 'ldg':
-      data = _decode_gpr(fields['DST'], half)
-      address = _decode_gpr(fields['SRC1'])
-    case 'ldl' | 'ldp':
-      data = _decode_gpr(fields['DST'], half)
-      address = _decode_gpr(fields['SRC'])
-    case 'stg':
-      if not fields['DST_OFF']: raise NotImplementedError('stg requires an immediate destination offset')
-      address = _decode_gpr(fields['SRC1'])
-      data = _decode_gpr(fields['SRC3'], half)
-    case 'stl' | 'stp':
-      address = _decode_gpr(fields['DST'])
-      data = _decode_gpr(fields['SRC'], half)
-    case _: raise AssertionError(form)
-  destinations = (data,) if is_load else ()
-  value = None if is_load else data
-  offset, components = fields['OFF'], fields['SIZE']
-  if not 1 <= components <= 4: raise ValueError(f'invalid {name} size {components}')
-  return IR3Instruction(category=6, name=name, dsts=destinations, srcs=(), sy=bool(fields['SY']), jp=bool(fields['JP']),
-                        memory=MemoryOperands(address=address, value=value, offset=offset,
-                                               components=components, element_bytes=element_bytes))
-
-def _decode_cat7(word: int) -> IR3Instruction:
-  _, fields = _match_form(word, ('bar',))
-  if tuple(fields[flag] for flag in ('G', 'L', 'R', 'W')) != (True, False, False, False):
-    raise NotImplementedError('only bar.g is implemented')
-  return IR3Instruction(7, 'bar.g', (), (), sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']))
-
 def _decode_cat1(word: int) -> IR3Instruction:
   form, fields = _match_form(word, _CAT1_FORMS)
   types = (fields['SRC_TYPE'], fields['DST_TYPE'])
@@ -341,6 +300,29 @@ def _decode_cat1(word: int) -> IR3Instruction:
   return IR3Instruction(1, name, destinations, sources, sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']),
                         sat=bool(fields['DM']), repeat=repeat, ul=bool(fields['UL']), rounding=rounding,
                         src_type=types[0], dst_type=types[1])
+
+def _decode_cat2(word: int) -> IR3Instruction:
+  name, fields = _match_form(word, _CAT2_FORMS)
+  full, repeat = bool(fields['FULL']), fields['REPEAT']
+  source_repeats = (bool(fields['SRC1_R']), bool(fields['SRC2_R']))
+  nop = 0
+  if repeat == 0 and any(source_repeats):
+    nop = int(source_repeats[0]) | int(source_repeats[1]) << 1
+    source_repeats = (False, False)
+
+  destination_half = bool(fields['DST_HALF'])
+  destination = _decode_gpr(fields['DST'], destination_half)
+  sources = [_decode_multisrc(fields['SRC1'], not full, source_repeats[0])]
+  if 'SRC2' in fields:
+    sources.append(_decode_multisrc(fields['SRC2'], not full, source_repeats[1]))
+
+  condition = None
+  if name in ('cmps.f', 'cmps.u', 'cmps.s'):
+    try: condition = _CONDITION_SUFFIXES[fields['COND']]
+    except KeyError: raise ValueError(f'invalid IR3 condition {fields["COND"]}') from None
+  return IR3Instruction(2, name, (destination,), tuple(sources), sy=bool(fields['SY']), ss=bool(fields['SS']),
+                        jp=bool(fields['JP']), sat=bool(fields['SAT']), repeat=repeat, nop=nop, ul=bool(fields['UL']),
+                        ei=bool(fields['EI']), condition=condition, src_half=not full, dst_half=destination_half)
 
 def _decode_cat3(word: int) -> IR3Instruction:
   name, fields = _match_form(word, _CAT3_FORMS)
@@ -385,28 +367,46 @@ def _decode_cat4(word: int) -> IR3Instruction:
                         ss=bool(fields['SS']), jp=bool(fields['JP']), sat=bool(fields['SAT']),
                         repeat=fields['REPEAT'], ul=bool(fields['UL']), src_half=half, dst_half=destination_half)
 
-def _decode_cat2(word: int) -> IR3Instruction:
-  name, fields = _match_form(word, _CAT2_FORMS)
-  full, repeat = bool(fields['FULL']), fields['REPEAT']
-  source_repeats = (bool(fields['SRC1_R']), bool(fields['SRC2_R']))
-  nop = 0
-  if repeat == 0 and any(source_repeats):
-    nop = int(source_repeats[0]) | int(source_repeats[1]) << 1
-    source_repeats = (False, False)
+def _decode_cat6(word: int) -> IR3Instruction:
+  form, fields = _match_form(word, _CAT6_FORMS)
+  value_type = fields['TYPE']
+  types = {mesa.TYPE_F16: 'f16', mesa.TYPE_U16: 'u16', mesa.TYPE_U8: 'u8', mesa.TYPE_U32: 'u32'}
+  if value_type not in types:
+    raise NotImplementedError(f'unsupported {form} type {value_type}')
+  name = f'{form}.{types[value_type]}'
+  if name not in _MEMORY_FORMS:
+    raise NotImplementedError(f'unsupported {form} type {value_type}')
+  _, is_load, element_bytes = _MEMORY_FORMS[name]
+  half = element_bytes < 4
 
-  destination_half = bool(fields['DST_HALF'])
-  destination = _decode_gpr(fields['DST'], destination_half)
-  sources = [_decode_multisrc(fields['SRC1'], not full, source_repeats[0])]
-  if 'SRC2' in fields:
-    sources.append(_decode_multisrc(fields['SRC2'], not full, source_repeats[1]))
+  match form:
+    case 'ldg':
+      data = _decode_gpr(fields['DST'], half)
+      address = _decode_gpr(fields['SRC1'])
+    case 'ldl' | 'ldp':
+      data = _decode_gpr(fields['DST'], half)
+      address = _decode_gpr(fields['SRC'])
+    case 'stg':
+      if not fields['DST_OFF']: raise NotImplementedError('stg requires an immediate destination offset')
+      address = _decode_gpr(fields['SRC1'])
+      data = _decode_gpr(fields['SRC3'], half)
+    case 'stl' | 'stp':
+      address = _decode_gpr(fields['DST'])
+      data = _decode_gpr(fields['SRC'], half)
+    case _: raise AssertionError(form)
+  destinations = (data,) if is_load else ()
+  value = None if is_load else data
+  offset, components = fields['OFF'], fields['SIZE']
+  if not 1 <= components <= 4: raise ValueError(f'invalid {name} size {components}')
+  return IR3Instruction(category=6, name=name, dsts=destinations, srcs=(), sy=bool(fields['SY']), jp=bool(fields['JP']),
+                        memory=MemoryOperands(address=address, value=value, offset=offset,
+                                               components=components, element_bytes=element_bytes))
 
-  condition = None
-  if name in ('cmps.f', 'cmps.u', 'cmps.s'):
-    try: condition = _CONDITION_SUFFIXES[fields['COND']]
-    except KeyError: raise ValueError(f'invalid IR3 condition {fields["COND"]}') from None
-  return IR3Instruction(2, name, (destination,), tuple(sources), sy=bool(fields['SY']), ss=bool(fields['SS']),
-                        jp=bool(fields['JP']), sat=bool(fields['SAT']), repeat=repeat, nop=nop, ul=bool(fields['UL']),
-                        ei=bool(fields['EI']), condition=condition, src_half=not full, dst_half=destination_half)
+def _decode_cat7(word: int) -> IR3Instruction:
+  _, fields = _match_form(word, ('bar',))
+  if tuple(fields[flag] for flag in ('G', 'L', 'R', 'W')) != (True, False, False, False):
+    raise NotImplementedError('only bar.g is implemented')
+  return IR3Instruction(7, 'bar.g', (), (), sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']))
 
 def _decode_instruction(word: int) -> IR3Instruction:
   category = next(index for index, form in enumerate(_CATEGORIES) if _matches(word, form))

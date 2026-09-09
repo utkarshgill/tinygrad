@@ -2,7 +2,7 @@ import ctypes
 from dataclasses import replace
 import pytest
 
-from test.mockgpu.qcom.emu import Dispatch, IR3Program, PrivateMemory, RegisterLayout, execute_dispatch
+from test.mockgpu.qcom.emu import Dispatch, IR3Program, PrivateMemory, RegisterLayout
 from test.mockgpu.qcom.ir3 import IR3Instruction as Instruction, IR3Register as Register, IR3Source as Source, MemoryOperands
 
 
@@ -23,7 +23,7 @@ def run_dispatch(body, size=8, merged=False, local_memory_size=1024, wave_size=6
 
   def check_range(start, count):
     if not address <= start or start + count > address + ctypes.sizeof(output): raise ValueError('outside output')
-  execute_dispatch(dispatch, check_range)
+  dispatch.execute(check_range)
   return tuple(output), output, dispatch
 
 
@@ -125,7 +125,7 @@ def test_dispatch_barrier_between_waves():
 def test_dispatch_rechecks_current_mappings():
   _, output, dispatch = run_dispatch([move(Register('r', 4, 0), 42)])
   def reject(start, count): raise ValueError('mapping removed')
-  with pytest.raises(ValueError, match='invalid address') as error: execute_dispatch(dispatch, reject)
+  with pytest.raises(ValueError, match='invalid address') as error: dispatch.execute(reject)
   assert str(error.value.__cause__) == 'mapping removed'
   assert tuple(output) == (42,) * 8
 
@@ -162,7 +162,7 @@ def test_dispatch_reuses_program_with_new_constants():
     dispatch = Dispatch(b'', (1, 1, 1), (1, 1, 1), RegisterLayout(64),
                         constants=(address & 0xffffffff, address >> 32, expected))
     dispatch.__dict__['program'] = program
-    execute_dispatch(dispatch)
+    dispatch.execute()
     assert output.value == expected
 
 
@@ -198,7 +198,7 @@ def test_dispatch_workgroup_ids():
   dispatch = Dispatch(b'', count, (1, 1, 1), RegisterLayout(64),
                       constants=(address & 0xffffffff, address >> 32), workgroup_id_register=0)
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert tuple(output) == tuple(range(len(output)))
 
 
@@ -221,7 +221,7 @@ def test_dispatch_private_wave_slots(per_wave, size):
   dispatch = Dispatch(b'', (groups, 1, 1), (size, 1, 1), RegisterLayout(64, mergedregs=True),
                       constants=(address & 0xffffffff, address >> 32), local_id_register=0, workgroup_id_register=1, private_memory=private)
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert tuple(output) == tuple(range(len(output)))
   assert bytes(backing[-8:]) == b'canaries'
 
@@ -244,5 +244,5 @@ def test_dispatch_private_memory_keeps_its_global_alias(per_wave):
                       constants=(private.base & 0xffffffff, private.base >> 32, output_address & 0xffffffff, output_address >> 32),
                       private_memory=private)
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert backing[0] == output[0] == 43

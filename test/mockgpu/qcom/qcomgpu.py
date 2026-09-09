@@ -65,13 +65,11 @@ def decode_pm4(words: tuple[int, ...]) -> tuple[PM4Packet, ...]:
 
 class QCOMGPU:
   def __init__(self, check_range: Callable[[int, int], object] | None = None,
-               execute_shader: Callable[[Dispatch, Callable[[int, int], object] | None], object] | None = None,
                clock: Callable[[], float] | None = None):
     self.registers: dict[int, int] = {}
     self.operation_mode: int | None = None
     self.loaded_state: dict[tuple[int, int], bytes] = {}
     self.check_range = check_range
-    self.execute_shader = execute_shader
     self._clock = clock or time.monotonic
 
   def _set_marker(self, values: tuple[int, ...]):
@@ -175,17 +173,15 @@ class QCOMGPU:
   def _execute_compute(self, values: tuple[int, ...]):
     if len(values) != 4: raise ValueError('invalid CP_EXEC_CS payload')
     if values[0] != 0: raise NotImplementedError(f'unsupported CP_EXEC_CS control word {values[0]:#x}')
-    if self.execute_shader is None: raise RuntimeError('IR3 shader executor is not connected')
-    layout = RegisterLayout(self.wave_size(), mergedregs=self.mergedregs(), constant_demotion=bool(
-      self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0) & mesa.A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE))
+    local_id, workgroup_id, workgroup_size = self.system_value_locations()
     const_config = self.registers.get(mesa.REG_A6XX_SP_CS_CONST_CONFIG)
     constants = self.constant_words() if const_config is None or const_config & mesa.A6XX_SP_CS_CONST_CONFIG_ENABLED else ()
     dispatch = Dispatch(code=self.shader_image(), workgroup_count=(values[1], values[2], values[3]),
-                        local_size=self.local_size(), layout=layout, constants=constants,
-                        local_id_register=self.local_id_register(), workgroup_id_register=self.workgroup_id_register(),
-                        workgroup_size_constant=self.workgroup_size_constant(), local_memory_size=self.local_memory_size(),
+                        local_size=self.local_size(), layout=self.register_layout(), constants=constants,
+                        local_id_register=local_id, workgroup_id_register=workgroup_id,
+                        workgroup_size_constant=workgroup_size, local_memory_size=self.local_memory_size(),
                         private_memory=self.private_memory())
-    self.execute_shader(dispatch, self.check_range)
+    dispatch.execute(self.check_range)
 
   def execute_packet(self, packet: PM4Packet) -> bool | None:
     header, values = packet.header, packet.values
@@ -237,15 +233,12 @@ class QCOMGPU:
     return (self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_2], self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_4],
             self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_6])
 
-  def wave_size(self) -> int:
+  def register_layout(self) -> RegisterLayout:
     if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
-    thread_size = (self.registers[mesa.REG_A6XX_SP_CS_CNTL_0] & mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__MASK) >> \
-      mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__SHIFT
-    return 128 if thread_size == mesa.THREAD128 else 64
-
-  def mergedregs(self) -> bool:
-    if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
-    return bool(self.registers[mesa.REG_A6XX_SP_CS_CNTL_0] & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS)
+    control = self.registers[mesa.REG_A6XX_SP_CS_CNTL_0]
+    thread_size = (control & mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__MASK) >> mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__SHIFT
+    return RegisterLayout(128 if thread_size == mesa.THREAD128 else 64, mergedregs=bool(control & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS),
+                          constant_demotion=bool(self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0) & mesa.A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE))
 
   def local_memory_size(self) -> int:
     control = self.registers.get(mesa.REG_A6XX_SP_CS_CNTL_1, 0)
@@ -286,33 +279,21 @@ class QCOMGPU:
     data = self.loaded_state[state_key]
     return struct.unpack(f'<{len(data) // 4}I', data)
 
-  def local_id_register(self) -> int | None:
+  def system_value_locations(self) -> tuple[int | None, int | None, int | None]:
+    """Local-ID GPR, workgroup-ID GPR, and workgroup-size constant component."""
     if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
       raise ValueError('compute constant configuration is not set')
     value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__MASK) >> \
+    local_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__SHIFT
-    if encoded == 0xfc: return None
-    if encoded % 4: raise ValueError(f'unaligned local identifier register {encoded:#x}')
-    return encoded // 4
-
-  def workgroup_id_register(self) -> int | None:
-    if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
-      raise ValueError('compute constant configuration is not set')
-    value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__MASK) >> \
+    workgroup_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__SHIFT
-    if encoded == 0xfc: return None
-    if encoded % 4: raise ValueError(f'unaligned workgroup identifier register {encoded:#x}')
-    return encoded // 4
-
-  def workgroup_size_constant(self) -> int | None:
-    if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
-      raise ValueError('compute constant configuration is not set')
-    value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__MASK) >> \
+    workgroup_size = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__SHIFT
-    return None if encoded == 0xfc else encoded
+    for name, encoded in (('local', local_id), ('workgroup', workgroup_id)):
+      if encoded % 4: raise ValueError(f'unaligned {name} identifier register {encoded:#x}')
+    return (None if local_id == 0xfc else local_id // 4, None if workgroup_id == 0xfc else workgroup_id // 4,
+            None if workgroup_size == 0xfc else workgroup_size)
 
   def shader_image(self) -> bytes:
     state_key = (mesa.SB6_CS_SHADER, mesa.ST6_SHADER)

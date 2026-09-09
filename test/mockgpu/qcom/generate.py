@@ -91,7 +91,7 @@ def _field_expression(bitset: Any, field: Any) -> str | None:
   scope = {}
   ancestor = bitset
   while ancestor is not None:
-    for name, value, _ in _fields(ancestor):
+    for name, value in _fields(ancestor).items():
       if name not in scope: scope[name] = value
     ancestor = bitset.isa.bitsets[ancestor.extends] if ancestor.extends is not None else None
   readable = {name for name, value in scope.items() if value is not None and (value.expr is None or
@@ -111,7 +111,7 @@ def _field_expression(bitset: Any, field: Any) -> str | None:
   return re.sub(r'\b[A-Za-z_]\w*\b', lambda match: f'f[{match[0]!r}]' if match[0] in readable else match[0], ast.unparse(tree))
 
 
-def _fields(bitset: Any) -> list[tuple[str, Any | None, str | None]]:
+def _fields(bitset: Any) -> dict[str, Any | None]:
   """Return safe fields and blockers for this bitset's own cases.
 
   Physical fields need one coordinate and type across declarations, even when
@@ -125,26 +125,21 @@ def _fields(bitset: Any) -> list[tuple[str, Any | None, str | None]]:
         continue
       declarations.setdefault(name, []).append((case, field))
 
-  result: list[tuple[str, Any | None, str | None]] = []
-  for name in sorted(declarations):
-    rows = declarations[name]
-    derived = [field for _, field in rows if getattr(field, "expr", None) is not None]
-    physical = [(case, field) for case, field in rows if getattr(field, "expr", None) is None]
-    if derived:
-      if len(rows) == 1 and rows[0][0].expr is None:
-        result.append((name, derived[0], None))
-      else: result.append((name, None, "derived or mixed field"))
+  result: dict[str, Any | None] = {}
+  for name, rows in sorted(declarations.items()):
+    if any(getattr(field, "expr", None) is not None for _, field in rows):
+      result[name] = rows[0][1] if len(rows) == 1 and rows[0][0].expr is None else None
       continue
 
-    signatures = {(field.low, field.high, field.type) for _, field in physical}
+    signatures = {(field.low, field.high, field.type) for _, field in rows}
     if len(signatures) != 1:
-      result.append((name, None, "conflicting raw layouts"))
+      result[name] = None
     else:
-      field = physical[0][1]
+      field = rows[0][1]
       size = bitset.get_size()
       if not isinstance(field.low, int) or not isinstance(field.high, int) or not 0 <= field.low <= field.high < size:
         raise ValueError(f"invalid {bitset.name}.{name} coordinates [{field.low}:{field.high}]")
-      result.append((name, field, None))
+      result[name] = field
   return result
 
 
@@ -166,7 +161,7 @@ def render_raw(isa: Any) -> str:
   ]
   for bitset in sorted(selected.values(), key=lambda item: (_depth(item, selected), item.name)):
     fields = declarations.get(bitset.extends, {}).copy()
-    fields.update({name: field for name, field, _ in _fields(bitset)})
+    fields.update(_fields(bitset))
     declarations[bitset.name] = fields
 
     physical: list[tuple[str, str, int, str]] = []
