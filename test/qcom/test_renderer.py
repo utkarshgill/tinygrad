@@ -45,6 +45,6 @@ for dtype, numpy_dtype, values in (
 actual = Tensor([12.0], dtype=dtypes.float16).exp().numpy()
 assert actual.dtype == np.float16 and np.isposinf(actual).all()
 """
-  result = subprocess.run([sys.executable, '-c', script], env={**os.environ, 'DEV': 'MOCK+QCOM:IR3'},
+  result = subprocess.run([sys.executable, '-c', script], env={**os.environ, 'DEV': 'MOCK+QCOM:IR3;CPU:CLANG', 'HCQ_RUNTIME_DEV': 'CPU'},
                           capture_output=True, text=True, timeout=60)
   assert result.returncode == 0, result.stdout + result.stderr

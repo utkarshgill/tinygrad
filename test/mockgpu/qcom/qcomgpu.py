@@ -5,11 +5,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from tinygrad.runtime.autogen import mesa
-from test.mockgpu.qcom.emu import Dispatch, PrivateMemory, RegisterLayout
+from test.mockgpu.qcom.emu import DEFAULT_LOCAL_MEMORY_BYTES, Shader, Dispatch, PrivateMemory, RegisterLayout
 
 _A6XX_INSTRUCTION_GROUP_BYTES = 16 * 8
 _A6XX_INSTRUCTION_GROUP_COUNT_MASK = (1 << 28) - 1
 _PM4_TYPE_MASK = 0xf0000000
+# A6xx system-value locations encode the unused r63.x component as 0xfc.
+_UNUSED_SYSTEM_VALUE = 0xfc
 _STATE_UNIT_BYTES = {
   (mesa.SB6_CS_SHADER, mesa.ST6_SHADER): 128,
   (mesa.SB6_CS_SHADER, mesa.ST6_CONSTANTS): 16,
@@ -22,6 +24,15 @@ _STATE_UNIT_BYTES = {
 class PM4Packet:
   header: int
   values: tuple[int, ...]
+
+  @property
+  def packet_type(self) -> int: return self.header & _PM4_TYPE_MASK
+
+  @property
+  def target(self) -> int:
+    if self.packet_type == mesa.CP_TYPE4_PKT: return (self.header >> 8) & 0x3ffff
+    if self.packet_type == mesa.CP_TYPE7_PKT: return (self.header >> 16) & 0x7f
+    raise NotImplementedError(f'unsupported PM4 packet type {self.packet_type:#x}')
 
 def _parity(value: int) -> int:
   return 1 ^ (value.bit_count() & 1)
@@ -39,20 +50,20 @@ def decode_pm4(words: tuple[int, ...]) -> tuple[PM4Packet, ...]:
     header = words[position]
     position += 1
 
-    packet_type = header & _PM4_TYPE_MASK
-    if packet_type == mesa.CP_TYPE4_PKT:
+    packet = PM4Packet(header, ())
+    if packet.packet_type == mesa.CP_TYPE4_PKT:
       count = header & 0x7f
-      first_register = (header >> 8) & 0x3ffff
+      first_register = packet.target
       expected = (mesa.CP_TYPE4_PKT | count | _parity(count) << 7 |
                   first_register << 8 | _parity(first_register) << 27)
       if count == 0: raise ValueError('empty PM4 register write')
       if first_register + count > 0x40000: raise ValueError('PM4 register write exceeds register space')
-    elif packet_type == mesa.CP_TYPE7_PKT:
+    elif packet.packet_type == mesa.CP_TYPE7_PKT:
       count = header & 0x3fff
-      opcode = (header >> 16) & 0x7f
+      opcode = packet.target
       expected = mesa.CP_TYPE7_PKT | count | _parity(count) << 15 | opcode << 16 | _parity(opcode) << 23
     else:
-      raise NotImplementedError(f'unsupported PM4 packet type {packet_type:#x}')
+      raise NotImplementedError(f'unsupported PM4 packet type {packet.packet_type:#x}')
 
     if header != expected: raise ValueError(f'invalid PM4 packet header {header:#x}')
     end = position + count
@@ -65,13 +76,11 @@ def decode_pm4(words: tuple[int, ...]) -> tuple[PM4Packet, ...]:
 
 class QCOMGPU:
   def __init__(self, check_range: Callable[[int, int], object] | None = None,
-               execute_shader: Callable[[Dispatch, Callable[[int, int], object] | None], object] | None = None,
                clock: Callable[[], float] | None = None):
     self.registers: dict[int, int] = {}
     self.operation_mode: int | None = None
     self.loaded_state: dict[tuple[int, int], bytes] = {}
     self.check_range = check_range
-    self.execute_shader = execute_shader
     self._clock = clock or time.monotonic
 
   def _set_marker(self, values: tuple[int, ...]):
@@ -175,26 +184,22 @@ class QCOMGPU:
   def _execute_compute(self, values: tuple[int, ...]):
     if len(values) != 4: raise ValueError('invalid CP_EXEC_CS payload')
     if values[0] != 0: raise NotImplementedError(f'unsupported CP_EXEC_CS control word {values[0]:#x}')
-    if self.execute_shader is None: raise RuntimeError('IR3 shader executor is not connected')
-    layout = RegisterLayout(self.wave_size(), mergedregs=self.mergedregs(), constant_demotion=bool(
-      self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0) & mesa.A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE))
+    local_id, workgroup_id, workgroup_size = self.system_value_locations()
     const_config = self.registers.get(mesa.REG_A6XX_SP_CS_CONST_CONFIG)
     constants = self.constant_words() if const_config is None or const_config & mesa.A6XX_SP_CS_CONST_CONFIG_ENABLED else ()
-    dispatch = Dispatch(code=self.shader_image(), workgroup_count=(values[1], values[2], values[3]),
-                        local_size=self.local_size(), layout=layout, constants=constants,
-                        local_id_register=self.local_id_register(), workgroup_id_register=self.workgroup_id_register(),
-                        workgroup_size_constant=self.workgroup_size_constant(), local_memory_size=self.local_memory_size(),
-                        private_memory=self.private_memory())
-    self.execute_shader(dispatch, self.check_range)
+    shader = Shader(code=self.shader_image(), layout=self.register_layout(), constants=constants,
+                    local_id_register=local_id, workgroup_id_register=workgroup_id, workgroup_size_constant=workgroup_size,
+                    local_memory_size=self.local_memory_size(), private_memory=self.private_memory())
+    dispatch = Dispatch(shader, (values[1], values[2], values[3]), self.local_size())
+    dispatch.execute(self.check_range)
 
   def execute_packet(self, packet: PM4Packet) -> bool | None:
-    header, values = packet.header, packet.values
-    packet_type = header & _PM4_TYPE_MASK
-    if packet_type == mesa.CP_TYPE4_PKT:
-      first_register = (header >> 8) & 0x3ffff
+    values = packet.values
+    if packet.packet_type == mesa.CP_TYPE4_PKT:
+      first_register = packet.target
       for offset, value in enumerate(values): self.registers[first_register + offset] = value
-    elif packet_type == mesa.CP_TYPE7_PKT:
-      opcode = (header >> 16) & 0x7f
+    elif packet.packet_type == mesa.CP_TYPE7_PKT:
+      opcode = packet.target
       match opcode:
         case mesa.CP_SET_MARKER: self._set_marker(values)
         case mesa.CP_WAIT_FOR_IDLE:
@@ -208,7 +213,7 @@ class QCOMGPU:
         case mesa.CP_EXEC_CS: self._execute_compute(values)
         case _: raise NotImplementedError(f'unsupported PM4 command {opcode:#x}')
     else:
-      raise NotImplementedError(f'unsupported PM4 packet type {packet_type:#x}')
+      raise NotImplementedError(f'unsupported PM4 packet type {packet.packet_type:#x}')
     return None
 
   def execute(self, words: tuple[int, ...], start: int = 0) -> int | None:
@@ -237,20 +242,17 @@ class QCOMGPU:
     return (self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_2], self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_4],
             self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_6])
 
-  def wave_size(self) -> int:
+  def register_layout(self) -> RegisterLayout:
     if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
-    thread_size = (self.registers[mesa.REG_A6XX_SP_CS_CNTL_0] & mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__MASK) >> \
-      mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__SHIFT
-    return 128 if thread_size == mesa.THREAD128 else 64
-
-  def mergedregs(self) -> bool:
-    if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
-    return bool(self.registers[mesa.REG_A6XX_SP_CS_CNTL_0] & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS)
+    control = self.registers[mesa.REG_A6XX_SP_CS_CNTL_0]
+    thread_size = (control & mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__MASK) >> mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__SHIFT
+    return RegisterLayout(128 if thread_size == mesa.THREAD128 else 64, mergedregs=bool(control & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS),
+                          constant_demotion=bool(self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0) & mesa.A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE))
 
   def local_memory_size(self) -> int:
     control = self.registers.get(mesa.REG_A6XX_SP_CS_CNTL_1, 0)
     encoded = (control & mesa.A6XX_SP_CS_CNTL_1_SHARED_SIZE__MASK) >> mesa.A6XX_SP_CS_CNTL_1_SHARED_SIZE__SHIFT
-    return 32 * 1024 if encoded == 0 else (encoded + 1) * 1024
+    return DEFAULT_LOCAL_MEMORY_BYTES if encoded == 0 else (encoded + 1) * 1024
 
   def private_memory(self) -> PrivateMemory | None:
     param = self.registers.get(mesa.REG_A6XX_SP_CS_PVT_MEM_PARAM, 0)
@@ -286,33 +288,22 @@ class QCOMGPU:
     data = self.loaded_state[state_key]
     return struct.unpack(f'<{len(data) // 4}I', data)
 
-  def local_id_register(self) -> int | None:
+  def system_value_locations(self) -> tuple[int | None, int | None, int | None]:
+    """Local-ID GPR, workgroup-ID GPR, and workgroup-size constant component."""
     if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
       raise ValueError('compute constant configuration is not set')
     value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__MASK) >> \
+    local_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__SHIFT
-    if encoded == 0xfc: return None
-    if encoded % 4: raise ValueError(f'unaligned local identifier register {encoded:#x}')
-    return encoded // 4
-
-  def workgroup_id_register(self) -> int | None:
-    if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
-      raise ValueError('compute constant configuration is not set')
-    value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__MASK) >> \
+    workgroup_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__SHIFT
-    if encoded == 0xfc: return None
-    if encoded % 4: raise ValueError(f'unaligned workgroup identifier register {encoded:#x}')
-    return encoded // 4
-
-  def workgroup_size_constant(self) -> int | None:
-    if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
-      raise ValueError('compute constant configuration is not set')
-    value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
-    encoded = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__MASK) >> \
+    workgroup_size = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__SHIFT
-    return None if encoded == 0xfc else encoded
+    for name, encoded in (('local', local_id), ('workgroup', workgroup_id)):
+      if encoded % 4: raise ValueError(f'unaligned {name} identifier register {encoded:#x}')
+    return (None if local_id == _UNUSED_SYSTEM_VALUE else local_id // 4,
+            None if workgroup_id == _UNUSED_SYSTEM_VALUE else workgroup_id // 4,
+            None if workgroup_size == _UNUSED_SYSTEM_VALUE else workgroup_size)
 
   def shader_image(self) -> bytes:
     state_key = (mesa.SB6_CS_SHADER, mesa.ST6_SHADER)

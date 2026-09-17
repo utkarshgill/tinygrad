@@ -1,14 +1,14 @@
 import contextlib, ctypes, errno, functools, mmap, threading, time, typing
 from dataclasses import dataclass, field
 
-from tinygrad.helpers import round_up
+from tinygrad.helpers import DEV, round_up
 from tinygrad.runtime.autogen import kgsl, libc
 from test.mockgpu.driver import VirtDriver, VirtFile, VirtFileDesc
 from test.mockgpu.qcom.qcomgpu import QCOMGPU
-from test.mockgpu.qcom.emu import execute_dispatch
 
 _A630_CHIP_ID = 0x06030000
 _PAGE_SIZE = 0x1000
+_PAGE_ALIGNMENT_BITS = _PAGE_SIZE.bit_length() - 1
 
 def _flag(name: str, value: int) -> int:
   return (value << getattr(kgsl, f'{name}_SHIFT')) & getattr(kgsl, f'{name}_MASK')
@@ -78,31 +78,51 @@ def _ioctl_request(ioctl: functools.partial) -> int:
   direction, base, number, struct_type = ioctl.args
   return direction << 30 | ctypes.sizeof(struct_type) << 16 | base << 8 | number
 
-_KGSL_IOCTL_REQUESTS = {
-  0x02: _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_GETPROPERTY),
-  0x07: _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID),
-  0x13: _ioctl_request(kgsl.IOCTL_KGSL_DRAWCTXT_CREATE),
-  0x15: _ioctl_request(kgsl.IOCTL_KGSL_MAP_USER_MEM),
-  0x21: _ioctl_request(kgsl.IOCTL_KGSL_SHAREDMEM_FREE),
-  0x32: _ioctl_request(kgsl.IOCTL_KGSL_SETPROPERTY),
-  0x45: _ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_ALLOC),
-  0x46: _ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_FREE),
-  0x4a: _ioctl_request(kgsl.IOCTL_KGSL_GPU_COMMAND),
-}
+class QCOMSubmissionError(Exception):
+  """A native submission failed; its original exception is retained as the cause."""
 
 class KGSLFileDesc(VirtFileDesc):
   def __init__(self, fd: int, driver: "QCOMDriver"):
     super().__init__(fd)
     self.driver = driver
 
+  @property
+  def submission_error(self) -> BaseException | None:
+    return self.driver.submission_errors.get(self.fd)
+
   def ioctl(self, fd: int, request: int, argp: int):
-    number = request & 0xff
-    if _KGSL_IOCTL_REQUESTS.get(number) != request:
-      raise NotImplementedError(f'unsupported KGSL ioctl request {request:#x}')
-    return self.driver.kgsl_ioctl(number, argp, self.fd)
+    if self.submission_error is not None and request in (
+      _ioctl_request(kgsl.IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID), _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID)):
+      raise QCOMSubmissionError(f'QCOM submission failed on fd {self.fd}') from self.submission_error
+    return self.driver.kgsl_ioctl(request, argp, self.fd)
 
   def mmap(self, start: int, size: int, prot: int, flags: int, fd: int, offset: int):
     return self.driver.kgsl_mmap(start, size, prot, flags, offset, self.fd)
+
+# Both function pointers must live as long as cached HCQ programs can call them.
+_native_ioctl = libc.dll.ioctl
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, use_errno=True)
+def _ioctl_callback(fd: int, request: int, argp: int) -> int:
+  from test.mockgpu.mockgpu import tracked_fds
+  file = tracked_fds.get(fd)
+  if not isinstance(file, KGSLFileDesc):
+    return _native_ioctl(ctypes.c_int(fd), ctypes.c_ulong(request), ctypes.c_void_p(argp))
+  if file.submission_error is None:
+    try:
+      result = file.ioctl(fd, request, argp)
+      file.driver._drain(raise_errors=False)
+      if file.submission_error is None: return result
+    except BaseException as error:
+      # Admission failures belong to this fd. Execution failures are recorded
+      # against their actual owner by _drain and do not escape the native call.
+      file.driver.submission_errors.setdefault(fd, error)
+  ctypes.set_errno(errno.EIO)
+  return -1
+
+# ccall resolves symbols by module and name, using the unchanged libc ioctl ABI.
+setattr(_ioctl_callback, '__name__', 'ioctl')
+_ioctl_callback.__module__ = _native_ioctl.__module__
 
 class QCOMDriver(VirtDriver):
   def __init__(self):
@@ -115,12 +135,33 @@ class QCOMDriver(VirtDriver):
     self.next_context_id = 1
     self.contexts: dict[int, KGSLDrawContext] = {}
     self.pending_submissions: list[KGSLSubmission] = []
+    self.submission_errors: dict[int, BaseException] = {}
+    self.ioctl_handlers = {
+      _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_GETPROPERTY): self._device_getproperty,
+      _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID): self._waittimestamp,
+      _ioctl_request(kgsl.IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID): self._readtimestamp,
+      _ioctl_request(kgsl.IOCTL_KGSL_DRAWCTXT_CREATE): self._drawctxt_create,
+      _ioctl_request(kgsl.IOCTL_KGSL_MAP_USER_MEM): self._map_user_mem,
+      _ioctl_request(kgsl.IOCTL_KGSL_SHAREDMEM_FREE): self._sharedmem_free,
+      _ioctl_request(kgsl.IOCTL_KGSL_SETPROPERTY): self._setproperty,
+      _ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_ALLOC): self._gpuobj_alloc,
+      _ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_FREE): self._gpuobj_free,
+      _ioctl_request(kgsl.IOCTL_KGSL_GPU_COMMAND): self._gpu_command,
+    }
     self.tracked_files.append(VirtFile('/dev/kgsl-3d0', functools.partial(KGSLFileDesc, driver=self)))
 
   def open(self, name, flags, mode, virtfile):
+    if any(t.interface == 'MOCK' and t.device == 'QCOM' for t in DEV.value):
+      self._install_ioctl()
     fd = self.next_fd
     self.next_fd += 1
     return virtfile.fdcls(fd)
+
+  def _install_ioctl(self):
+    from tinygrad.runtime.support.hcq2 import HCQ_RUNTIME_DEV
+    if HCQ_RUNTIME_DEV.value != 'CPU':
+      raise RuntimeError('QCOM MockGPU requires HCQ_RUNTIME_DEV=CPU for native ioctl submission')
+    setattr(libc.dll, 'ioctl', _ioctl_callback)
 
   def _context(self, context_id: int, owner_fd: int) -> KGSLDrawContext:
     context = self.contexts.get(context_id)
@@ -146,7 +187,7 @@ class QCOMDriver(VirtDriver):
           return gpu_object
       raise ValueError(f'invalid GPU memory range {address:#x}:{address + size:#x}')
 
-  def _drain(self) -> None:
+  def _drain(self, raise_errors: bool = True) -> None:
     with self._lock:
       while self.pending_submissions:
         blocked_contexts: set[int] = set()
@@ -161,10 +202,14 @@ class QCOMDriver(VirtDriver):
             if submission.timestamp != (context.completed_timestamp + 1) & 0xffffffff:
               raise RuntimeError(f'out-of-order KGSL timestamp {submission.timestamp}')
             blocked_at = context.gpu.execute(submission.pm4_words(), submission.cursor)
-          except Exception:
+          except BaseException as error:
+            self.submission_errors.setdefault(context.owner_fd, error)
             context.faulted = True
             self.pending_submissions = [pending for pending in self.pending_submissions if pending.context_id != submission.context_id]
-            raise
+            if raise_errors: raise
+            blocked_contexts.add(submission.context_id)
+            made_progress = True
+            continue
           if blocked_at is None:
             context.completed_timestamp = submission.timestamp
             self.pending_submissions.remove(submission)
@@ -184,6 +229,15 @@ class QCOMDriver(VirtDriver):
       raise ValueError('KGSL device information buffer is too small')
     if not request.value: raise ValueError('KGSL device information buffer is null')
     kgsl.struct_kgsl_devinfo.from_address(typing.cast(int, request.value)).chip_id = _A630_CHIP_ID
+    return 0
+
+  def _readtimestamp(self, argp: int, owner_fd: int) -> int:
+    request = kgsl.struct_kgsl_cmdstream_readtimestamp_ctxtid.from_address(argp)
+    with self._lock:
+      context = self._context(request.context_id, owner_fd)
+      if request.type == kgsl.KGSL_TIMESTAMP_QUEUED: request.timestamp = context.next_timestamp
+      elif request.type == kgsl.KGSL_TIMESTAMP_RETIRED: request.timestamp = context.completed_timestamp
+      else: raise NotImplementedError(f'unsupported KGSL timestamp type {request.type}')
     return 0
 
   def _waittimestamp(self, argp: int, owner_fd: int) -> int:
@@ -214,8 +268,7 @@ class QCOMDriver(VirtDriver):
     context_id = self.next_context_id
     self.next_context_id += 1
     request.drawctxt_id = context_id
-    self.contexts[context_id] = KGSLDrawContext(owner_fd, QCOMGPU(
-      check_range=GPUAddressSpace(self, owner_fd), execute_shader=execute_dispatch))
+    self.contexts[context_id] = KGSLDrawContext(owner_fd, QCOMGPU(check_range=GPUAddressSpace(self, owner_fd)))
     return 0
 
   def _setproperty(self, argp: int, owner_fd: int) -> int:
@@ -241,27 +294,26 @@ class QCOMDriver(VirtDriver):
     return 0
 
   def _gpuobj_alloc(self, argp: int, owner_fd: int) -> int:
+    """Register an object; kgsl_mmap provides its backing memory later."""
     request = kgsl.struct_kgsl_gpuobj_alloc.from_address(argp)
-    if request.size <= 0 or request.size > 0xffffffff:
+    size = round_up(request.size, _PAGE_SIZE)
+    if not 0 < size <= 0xffffffff:
       raise ValueError(f'invalid KGSL allocation size {request.size}')
 
-    flags = int(request.flags)
+    flags = request.flags
     if flags & ~_SUPPORTED_ALLOC_FLAG_MASK:
       raise NotImplementedError(f'unsupported KGSL allocation flags {request.flags:#x}')
     if not flags & kgsl.KGSL_MEMFLAGS_USE_CPU_MAP:
       raise NotImplementedError('KGSL allocations require USE_CPU_MAP')
 
-    # mmap() supplies page-aligned CPU/GPU addresses here; larger hints are not
-    # accepted until the mock can enforce them rather than merely echoing them.
+    # The mock only supports page alignment.
     alignment = (flags & kgsl.KGSL_MEMALIGN_MASK) >> kgsl.KGSL_MEMALIGN_SHIFT
-    if alignment > 12:
+    if alignment > _PAGE_ALIGNMENT_BITS:
       raise NotImplementedError(f'unsupported KGSL allocation alignment {alignment}')
-    flags = (flags & ~kgsl.KGSL_MEMALIGN_MASK) | _flag('KGSL_MEMALIGN', 12)
-
     cache_mode = (flags & kgsl.KGSL_CACHEMODE_MASK) >> kgsl.KGSL_CACHEMODE_SHIFT
     # The A630 kernel's arm64 filter maps WRITETHROUGH to WRITEBACK.
-    if cache_mode == kgsl.KGSL_CACHEMODE_WRITETHROUGH:
-      flags = (flags & ~kgsl.KGSL_CACHEMODE_MASK) | _flag('KGSL_CACHEMODE', kgsl.KGSL_CACHEMODE_WRITEBACK)
+    if cache_mode == kgsl.KGSL_CACHEMODE_WRITETHROUGH: cache_mode = kgsl.KGSL_CACHEMODE_WRITEBACK
+    flags = kgsl.KGSL_MEMFLAGS_USE_CPU_MAP | _flag('KGSL_MEMALIGN', _PAGE_ALIGNMENT_BITS) | _flag('KGSL_CACHEMODE', cache_mode)
 
     metadata = b''
     if request.metadata_len and request.metadata:
@@ -272,26 +324,29 @@ class QCOMDriver(VirtDriver):
         if not (0x20 <= value <= 0x7e or 0xa0 <= value <= 0xff): metadata[index] = ord('?')
       metadata = bytes(metadata)
 
-    size = round_up(request.size, _PAGE_SIZE)
-    if size > 0xffffffff:
-      raise ValueError(f'invalid KGSL allocation size {request.size}')
+    request.id = self._register_object(GPUObject(size, owner_fd, metadata=metadata))
+    request.size = request.mmapsize = size
+    request.flags = flags
+    return 0
+
+  def _register_object(self, gpu_object: GPUObject) -> int:
     object_id = self.next_object_id
     self.next_object_id += 1
-    request.size, request.flags = size, flags
-    request.mmapsize = size
-    request.id = object_id
-    self.gpu_objects[object_id] = GPUObject(size, owner_fd, metadata=metadata)
+    self.gpu_objects[object_id] = gpu_object
     self._last_range = None
-    return 0
+    return object_id
+
+  def _free_object(self, object_id: int, owner_fd: int) -> None:
+    gpu_object = self.gpu_objects.get(object_id)
+    if gpu_object is None or gpu_object.owner_fd != owner_fd: raise ValueError(f'invalid KGSL object {object_id}')
+    self.gpu_objects.pop(object_id)
+    self._last_range = None
 
   def _gpuobj_free(self, argp: int, owner_fd: int) -> int:
     request = kgsl.struct_kgsl_gpuobj_free.from_address(argp)
     if request.flags or request.priv or request.type or request.len:
       raise NotImplementedError('asynchronous KGSL object free is not implemented')
-    gpu_object = self.gpu_objects.get(request.id)
-    if gpu_object is None or gpu_object.owner_fd != owner_fd: raise ValueError(f'invalid KGSL object {request.id}')
-    self.gpu_objects.pop(request.id)
-    self._last_range = None
+    self._free_object(request.id, owner_fd)
     return 0
 
   def _map_user_mem(self, argp: int, owner_fd: int) -> int:
@@ -331,10 +386,7 @@ class QCOMDriver(VirtDriver):
     # is the borrowed host range; no allocation or ownership transfer occurs.
     request.gpuaddr = request.hostptr
     request.flags = (flags & _MAP_USER_MEM_FLAG_MASK) | kgsl.KGSL_MEMFLAGS_USERMEM_ADDR
-    object_id = self.next_object_id
-    self.next_object_id += 1
-    self.gpu_objects[object_id] = GPUObject(request.len, owner_fd, address=request.gpuaddr, user_mem=True)
-    self._last_range = None
+    self._register_object(GPUObject(request.len, owner_fd, address=request.gpuaddr, user_mem=True))
     return 0
 
   def _sharedmem_free(self, argp: int, owner_fd: int) -> int:
@@ -345,8 +397,7 @@ class QCOMDriver(VirtDriver):
                       if gpu_object.owner_fd == owner_fd and gpu_object.address is not None and
                       gpu_object.address <= request.gpuaddr < gpu_object.address + gpu_object.size), None)
     if object_id is not None:
-      self.gpu_objects.pop(object_id)
-      self._last_range = None
+      self._free_object(object_id, owner_fd)
       return 0
     raise ValueError(f'invalid KGSL shared-memory address {request.gpuaddr:#x}')
 
@@ -372,19 +423,14 @@ class QCOMDriver(VirtDriver):
       request.context_id, request.timestamp, command.gpuaddr, command.size))
     return 0
 
-  def kgsl_ioctl(self, number: int, argp: int, owner_fd: int):
-    if number == 0x07: return self._waittimestamp(argp, owner_fd)
+  def kgsl_ioctl(self, request: int, argp: int, owner_fd: int):
+    # The full request validates direction, type, and structure size before dereferencing argp.
+    if request not in self.ioctl_handlers: raise NotImplementedError(f'unsupported KGSL ioctl request {request:#x}')
+    handler = self.ioctl_handlers[request]
+    # Waiting takes the lock only while draining; other owners must be able to make progress.
+    if handler == self._waittimestamp: return handler(argp, owner_fd)
     with self._lock:
-      match number:
-        case 0x02: return self._device_getproperty(argp, owner_fd)
-        case 0x13: return self._drawctxt_create(argp, owner_fd)
-        case 0x15: return self._map_user_mem(argp, owner_fd)
-        case 0x21: return self._sharedmem_free(argp, owner_fd)
-        case 0x32: return self._setproperty(argp, owner_fd)
-        case 0x45: return self._gpuobj_alloc(argp, owner_fd)
-        case 0x46: return self._gpuobj_free(argp, owner_fd)
-        case 0x4a: return self._gpu_command(argp, owner_fd)
-        case _: raise NotImplementedError(f'unsupported KGSL ioctl {number:#x}')
+      return handler(argp, owner_fd)
 
   def kgsl_mmap(self, start: int, size: int, prot: int, flags: int, offset: int, owner_fd: int) -> int:
     with self._lock:

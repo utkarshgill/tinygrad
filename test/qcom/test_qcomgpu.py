@@ -7,7 +7,7 @@ import pytest
 from tinygrad.runtime.autogen import mesa
 from tinygrad.runtime.ops_qcom import QCOMComputeQueue, pkt4_hdr, pkt7_hdr, qreg
 from test.mockgpu.qcom.qcomgpu import PM4Packet, QCOMGPU, decode_pm4
-from test.mockgpu.qcom.emu import Dispatch, DispatchedWorkgroup, PrivateMemory, RegisterLayout, execute_dispatch
+from test.mockgpu.qcom.emu import Shader, Dispatch, DispatchedWorkgroup, PrivateMemory, RegisterLayout
 from test.mockgpu.qcom.ir3 import IR3Register
 
 
@@ -389,13 +389,14 @@ def test_shader_image_rejects_reserved_size_bits():
 
 
 @pytest.mark.parametrize('demotion', [False, True])
-def test_execute_compute_shader(demotion):
+def test_execute_compute_shader(demotion, monkeypatch):
   shader = (ctypes.c_uint32 * 32)(*range(32))
   address = ctypes.addressof(shader)
   constants = (ctypes.c_uint32 * 4)(10, 20, 30, 40)
   constants_address = ctypes.addressof(constants)
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, check_range: calls.append((dispatch, check_range)))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, check_range: calls.append((dispatch, check_range)))
+  gpu = QCOMGPU()
   state_control = qreg.cp_load_state6_0(
     state_type=mesa.ST6_SHADER, state_src=mesa.SS6_INDIRECT, state_block=mesa.SB6_CS_SHADER, num_unit=1)
   constant_control = qreg.cp_load_state6_0(
@@ -415,10 +416,16 @@ def test_execute_compute_shader(demotion):
     qreg.a6xx_sp_cs_const_config_0(localidregid=12, wgidconstid=16, wgsizeconstid=20),
     pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 2, 3, 4,
   ))
-  expected = Dispatch(code=bytes(shader), workgroup_count=(2, 3, 4), local_size=(8, 4, 1),
-                      layout=RegisterLayout(64, mergedregs=False, constant_demotion=demotion),
-                      constants=(10, 20, 30, 40), local_id_register=3, workgroup_id_register=4,
-                      workgroup_size_constant=20, local_memory_size=32 * 1024)
+  expected = Dispatch(
+    Shader(
+      code=bytes(shader),
+      layout=RegisterLayout(64, mergedregs=False, constant_demotion=demotion),
+      constants=(10, 20, 30, 40),
+      local_id_register=3,
+      workgroup_id_register=4,
+      workgroup_size_constant=20,
+      local_memory_size=32 * 1024,
+    ), (2, 3, 4), (8, 4, 1))
   assert calls == [(expected, None)]
 
   # A later PM4 update must not change the launch we already handed off.
@@ -431,22 +438,23 @@ def test_execute_compute_shader(demotion):
   first, second = (dispatch for dispatch, _ in calls)
   assert first == expected
   assert second.workgroup_count == (1, 1, 1)
-  assert second.layout == RegisterLayout(128, mergedregs=True, constant_demotion=demotion)
-  assert second.constants == (99, 20, 30, 40)
+  assert second.shader.layout == RegisterLayout(128, mergedregs=True, constant_demotion=demotion)
+  assert second.shader.constants == (99, 20, 30, 40)
   # Prepare the older launch after the update, not before it.
-  words = first.constant_buf.as_memoryview(force_zero_copy=True).cast('I')
+  words = first.constant_buf.as_memoryview(allow_zero_copy=True).cast('I')
   assert tuple(words[:4]) == (10, 20, 30, 40)
   assert tuple(words[20:23]) == (8, 4, 1)
 
 
 @pytest.mark.parametrize('per_wave', [False, True])
-def test_execute_compute_carries_private_memory_registers(per_wave):
+def test_execute_compute_carries_private_memory_registers(per_wave, monkeypatch):
   shader = bytes(128)
   constants = bytes(16)
   backing = (ctypes.c_uint8 * (3 * 4096))()
   base = ctypes.addressof(backing)
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, check_range: calls.append(dispatch))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, check_range: calls.append(dispatch))
+  gpu = QCOMGPU()
   gpu.loaded_state[(mesa.SB6_CS_SHADER, mesa.ST6_SHADER)] = shader
   gpu.loaded_state[(mesa.SB6_CS_SHADER, mesa.ST6_CONSTANTS)] = constants
 
@@ -464,12 +472,9 @@ def test_execute_compute_carries_private_memory_registers(per_wave):
     pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 1, 1, 1,
   ))
 
-  assert calls == [Dispatch(code=shader, workgroup_count=(1, 1, 1), local_size=(1, 1, 1),
-                             layout=RegisterLayout(64), constants=(0, 0, 0, 0),
-                             local_id_register=None, workgroup_id_register=None,
-                             workgroup_size_constant=None, local_memory_size=32 * 1024,
-                             private_memory=PrivateMemory(base=base, per_item=1024, per_sp=3 * 4096,
-                                                           per_wave=per_wave))]
+  expected_shader = Shader(code=shader, layout=RegisterLayout(64), constants=(0, 0, 0, 0),
+                           private_memory=PrivateMemory(base=base, per_item=1024, per_sp=3 * 4096, per_wave=per_wave))
+  assert calls == [Dispatch(expected_shader, (1, 1, 1), (1, 1, 1))]
 
 
 @pytest.mark.parametrize('per_wave', [False, True])
@@ -496,7 +501,7 @@ def test_pm4_private_bytes_are_visible_through_global_alias(per_wave):
                                      output_base & 0xffffffff, output_base >> 32)
   shader = (ctypes.c_uint8 * len(shader_bytes)).from_buffer_copy(shader_bytes)
   checked: list[tuple[int, int]] = []
-  gpu = QCOMGPU(check_range=lambda address, size: checked.append((address, size)), execute_shader=execute_dispatch)
+  gpu = QCOMGPU(check_range=lambda address, size: checked.append((address, size)))
 
   gpu.execute((
     pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
@@ -527,16 +532,14 @@ def test_pm4_private_bytes_are_visible_through_global_alias(per_wave):
 
 def test_qcom_program_copies_compiler_private_layout_variant():
   # Compile a real A630 NIR variant, then exercise both serialized values of
-  # the compiler-owned layout bit through the QCOMProgram constructor.
-  import itertools
+  # the compiler-owned layout bit through QCOMProgramData.
   from tinygrad import dtypes
   from tinygrad.codegen import to_program
   from tinygrad.device import TinyELF
   from tinygrad.helpers import Target
   from tinygrad.renderer.nir import IR3Renderer
-  from tinygrad.runtime.ops_qcom import QCOMProgram
+  from tinygrad.runtime.ops_qcom import QCOMProgramData
   from tinygrad.runtime.support.compiler_mesa import IR3Compiler
-  from tinygrad.runtime.support.hcq import HCQBuffer
   from tinygrad.uop.ops import AddrSpace, KernelInfo, UOp
 
   renderer = IR3Renderer(Target('QCOM', 'IR3', 'a630'))
@@ -546,36 +549,25 @@ def test_qcom_program_copies_compiler_private_layout_variant():
   variant, _, _, _ = IR3Compiler.unpack_lib(elf.lib)
   generated_mode = bool(variant.pvtmem_per_wave)
 
-  class Allocator:
-    def __init__(self): self.buffers = []
-    def alloc(self, size, _spec):
-      backing = (ctypes.c_uint8 * max(size, 1))()
-      self.buffers.append(backing)
-      return HCQBuffer(ctypes.addressof(backing), size)
-    def free(self, *_args): pass
-
-  allocator = Allocator()
-  device = SimpleNamespace(renderer=renderer, allocator=allocator, device='MOCK+QCOM',
-                           prof_prg_counter=itertools.count(), _ensure_stack_size=lambda _size: None)
+  device = SimpleNamespace(renderer=renderer)
   variant_offset = getattr(type(variant).pvtmem_per_wave, 'offset')  # type: ignore[attr-defined]
   for mode in (generated_mode, not generated_mode):
     serialized = bytearray(elf.lib)
     serialized[variant_offset] = int(mode)
-    program = QCOMProgram(device, TinyELF(bytes(serialized), elf.name, elf.target, elf.signature))  # type: ignore[arg-type]
+    program = QCOMProgramData(device, TinyELF(bytes(serialized), elf.name, elf.target, elf.signature))  # type: ignore[arg-type]
     assert program.pvtmem_per_wave is mode
+    assert program.mergedregs is bool(variant.mergedregs)
 
 
 def test_qcom_program_allocates_compiler_constant_extent_before_descriptors():
-  import itertools
   import struct
   from tinygrad import dtypes
   from tinygrad.codegen import to_program
   from tinygrad.device import TinyELF
   from tinygrad.helpers import Target
   from tinygrad.renderer.nir import IR3Renderer
-  from tinygrad.runtime.ops_qcom import QCOMProgram
+  from tinygrad.runtime.ops_qcom import QCOMProgramData
   from tinygrad.runtime.support.compiler_mesa import IR3Compiler
-  from tinygrad.runtime.support.hcq import HCQBuffer
   from tinygrad.uop.ops import AddrSpace, KernelInfo, UOp
 
   renderer = IR3Renderer(Target('QCOM', 'IR3', 'a630'))
@@ -587,18 +579,8 @@ def test_qcom_program_allocates_compiler_constant_extent_before_descriptors():
   elf = to_program(out.index(UOp.const(0)).store(value).sink(arg=KernelInfo(name='qcom_const_extent')), renderer).to_elf()
   variant, const_state, imm_vals, _ = IR3Compiler.unpack_lib(elf.lib)
 
-  class Allocator:
-    def __init__(self): self.buffers = []
-    def alloc(self, size, _spec):
-      backing = (ctypes.c_uint8 * max(size, 1))()
-      self.buffers.append(backing)
-      return HCQBuffer(ctypes.addressof(backing), size)
-    def free(self, *_args): pass
-
-  allocator = Allocator()
-  device = SimpleNamespace(renderer=renderer, allocator=allocator, device='MOCK+QCOM',
-                           prof_prg_counter=itertools.count(), _ensure_stack_size=lambda _size: None)
-  program = QCOMProgram(device, TinyELF(elf.lib, elf.name, elf.target, elf.signature))  # type: ignore[arg-type]
+  device = SimpleNamespace(renderer=renderer)
+  program = QCOMProgramData(device, elf)  # type: ignore[arg-type]
 
   assert variant.constlen > 128
   assert len(imm_vals) > 2048
@@ -615,7 +597,7 @@ def test_qcom_program_allocates_compiler_constant_extent_before_descriptors():
   oversized = bytearray(elf.lib)
   struct.pack_into('<I', oversized, variant_offset, 260)
   with pytest.raises(ValueError, match='exceeds A630 limit'):
-    QCOMProgram(device, TinyELF(bytes(oversized), elf.name, elf.target, elf.signature))  # type: ignore[arg-type]
+    QCOMProgramData(device, TinyELF(bytes(oversized), elf.name, elf.target, elf.signature))  # type: ignore[arg-type]
 
 
 def test_private_memory_allows_base_with_zero_sizes():
@@ -638,31 +620,39 @@ def test_private_memory_rejects_incomplete_configuration(param, size, expected):
 
 
 @pytest.mark.parametrize('per_wave', [False, True])
+@pytest.mark.parametrize('mergedregs', [False, True])
 @pytest.mark.parametrize('constlen', [0, 4, 256])
-def test_compute_queue_emits_constant_and_private_memory_state(per_wave, constlen):
-  device: Any = SimpleNamespace()
-  queue: Any = QCOMComputeQueue(device)
+def test_compute_queue_emits_constant_and_private_memory_state(per_wave, mergedregs, constlen, monkeypatch):
+  from tinygrad import dtypes
+  from tinygrad.runtime import ops_qcom
+  from tinygrad.runtime.support.hcq2 import EncodeCtx
+  from tinygrad.uop.ops import Ops, ProgramInfo, UOp
+
+  # Encode symbolic addresses on CPU; this unit test neither allocates nor launches on QCOM.
+  devs = ('CPU',)
+  program = UOp(Ops.PROGRAM, arg=ProgramInfo())
+  call = program.call()
+  submit = UOp.custom_function('submit_qcom_compute', UOp(Ops.LINEAR, src=(call,), arg=(devs, 'COMPUTE')))
+  queue: Any = QCOMComputeQueue(EncodeCtx(devs), submit)
   emitted = []
-  queue.bind_args_state = lambda _args_state: None
   queue.cmd = lambda opcode, *values: emitted.append(('cmd', opcode, values))
   queue.reg = lambda register, *values: emitted.append(('reg', register, values))
   queue._cache_flush = lambda **_kwargs: None
 
-  stack = (ctypes.c_uint8 * 4096)()
-  image = (ctypes.c_uint8 * 128)()
-  args = (ctypes.c_uint8 * 4096)()
-  program = SimpleNamespace(
-    NIR=True, constlen=constlen, mergedregs=False, pvtmem_per_wave=per_wave, pvtmem_size_per_item=2, pvtmem_size_total=3,
-    hregs=0, fregs=0, brnchstck=0, prg_offset=0, lib_gpu=SimpleNamespace(va_addr=ctypes.addressof(image)),
-    dev=SimpleNamespace(_stack=SimpleNamespace(va_addr=ctypes.addressof(stack))), shared_size=1, wgsz=0xfc,
-    hw_stack_offset=0, image_size=128, samp_cnt=0, tex_cnt=0, ibo_cnt=0, wgid=0xfc, lid=0xfc,
+  data = SimpleNamespace(
+    NIR=True, constlen=constlen, mergedregs=mergedregs, pvtmem_per_wave=per_wave, pvtmem_size_per_item=2, pvtmem_size_total=3,
+    hregs=0, fregs=0, brnchstck=0, prg_offset=0, shared_size=1, wgsz=0xfc, max_threads=1024,
+    hw_stack_offset=4096, image_size=128, samp_cnt=0, tex_cnt=0, ibo_cnt=0, wgid=0xfc, lid=0xfc,
+    signature=(), consts_info=(), samplers=[], samp_off=4096, tex_off=4096, ibo_off=4096, buf_off=0, kernargs_alloc_size=4096,
   )
-  args_state = SimpleNamespace(buf=SimpleNamespace(va_addr=ctypes.addressof(args)), prg=program)
+  image = UOp.placeholder((128,), dtypes.uint8, device=devs)
+  monkeypatch.setattr(ops_qcom, 'qcom_build_program', lambda _dev, _prg, _devs: (data, image))
 
-  queue.exec(program, args_state, (1, 1, 1), (1, 1, 1))
+  queue.exec(call, program)
 
   _, values = next((kind, values) for kind, register, values in emitted
                    if kind == 'reg' and register == mesa.REG_A6XX_SP_CS_CNTL_0)
+  assert bool(values[0] & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS) is mergedregs
   assert bool(values[-1] & mesa.A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT) is per_wave
 
   constant_commands = [values for kind, opcode, values in emitted
@@ -677,9 +667,10 @@ def test_compute_queue_emits_constant_and_private_memory_state(per_wave, constle
   assert bool(config & mesa.A6XX_SP_CS_CONST_CONFIG_ENABLED) == bool(constlen)
 
 
-def test_qcom_gpu_drops_stale_constants_when_constant_state_is_disabled():
+def test_qcom_gpu_drops_stale_constants_when_constant_state_is_disabled(monkeypatch):
   calls = []
-  gpu = QCOMGPU(execute_shader=lambda dispatch, _check_range: calls.append(dispatch.constants))
+  monkeypatch.setattr(Dispatch, 'execute', lambda dispatch, _check_range: calls.append(dispatch.shader.constants))
+  gpu = QCOMGPU()
   gpu.registers.update({
     mesa.REG_A6XX_SP_CS_NDRANGE_0: qreg.a6xx_sp_cs_ndrange_0(kerneldim=3),
     mesa.REG_A6XX_SP_CS_CNTL_0: qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
@@ -703,71 +694,71 @@ def test_execute_compute_shader_rejects_control_word():
     gpu.execute((pkt7_hdr(mesa.CP_EXEC_CS, 4), 1, 2, 3, 4))
 
 
-def test_execute_compute_shader_requires_executor():
+def test_execute_compute_shader_requires_configuration():
   gpu = QCOMGPU()
-  with pytest.raises(RuntimeError, match='executor is not connected'):
+  with pytest.raises(ValueError, match='compute constant configuration is not set'):
     gpu.execute((pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 2, 3, 4))
 
 
 def test_wave_size_comes_from_compute_control():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64)
-  assert gpu.wave_size() == 64
+  assert gpu.register_layout().wave_size == 64
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD128)
-  assert gpu.wave_size() == 128
+  assert gpu.register_layout().wave_size == 128
 
 def test_merged_register_mode_comes_from_compute_control():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64)
-  assert not gpu.mergedregs()
+  assert not gpu.register_layout().mergedregs
   gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] |= mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS
-  assert gpu.mergedregs()
+  assert gpu.register_layout().mergedregs
 
 
 def test_wave_size_requires_compute_control():
   with pytest.raises(ValueError, match='compute shader control'):
-    QCOMGPU().wave_size()
+    QCOMGPU().register_layout()
 
 
 def test_local_id_register():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=20)
-  assert gpu.local_id_register() == 5
+  assert gpu.system_value_locations() == (5, 0, 0)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc)
-  assert gpu.local_id_register() is None
+  assert gpu.system_value_locations() == (None, 0, 0)
 
 
 def test_local_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=21)
   with pytest.raises(ValueError, match='unaligned local identifier register'):
-    gpu.local_id_register()
+    gpu.system_value_locations()
 
 
 def test_workgroup_id_register():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=24)
-  assert gpu.workgroup_id_register() == 6
+  assert gpu.system_value_locations() == (0, 6, 0)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=0xfc)
-  assert gpu.workgroup_id_register() is None
+  assert gpu.system_value_locations() == (0, None, 0)
 
 
 def test_workgroup_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=25)
   with pytest.raises(ValueError, match='unaligned workgroup identifier register'):
-    gpu.workgroup_id_register()
+    gpu.system_value_locations()
 
 
 def test_workgroup_size_constant():
   gpu = QCOMGPU()
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=28)
-  assert gpu.workgroup_size_constant() == 28
+  assert gpu.system_value_locations() == (0, 0, 28)
 
   gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=0xfc)
-  assert gpu.workgroup_size_constant() is None
+  assert gpu.system_value_locations() == (0, 0, None)
 
 def test_local_memory_size():
   gpu = QCOMGPU()
@@ -798,7 +789,7 @@ def test_pm4_constant_mode_reaches_native_execution(mergedregs, monkeypatch):
 
   monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute_and_observe)
 
-  gpu = QCOMGPU(execute_shader=execute_dispatch)
+  gpu = QCOMGPU()
   gpu.execute((
     pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_NDRANGE_0, 1), qreg.a6xx_sp_cs_ndrange_0(kerneldim=3),

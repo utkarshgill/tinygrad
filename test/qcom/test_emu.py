@@ -1,10 +1,12 @@
 import ctypes, gc, math, operator, struct, weakref, pytest
+from dataclasses import replace
 from tinygrad import dtypes
 from tinygrad.device import Buffer
 from tinygrad.runtime.autogen import mesa
 import test.mockgpu.qcom.emu as qcom_emu
 from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, MemoryOperands, decode_ir3
-from test.mockgpu.qcom.emu import Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout, WaveState, execute_dispatch
+from test.mockgpu.qcom.emu import (Shader, Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout,
+                                 WaveState, WorkgroupBatch, BatchState)
 
 def execute_instruction(state, instruction, local_memory=None):
   # A one-instruction shader uses the same executor as a dispatched shader.
@@ -17,7 +19,7 @@ def execute_instruction(state, instruction, local_memory=None):
 def test_enabled_mask_returns_independent_fiber_values(fiber_count):
   state = WaveState(fiber_count, RegisterLayout(128))
   for mask in ([True] * fiber_count, [False] * fiber_count, [fiber % 2 == 0 for fiber in range(fiber_count)]):
-    state.set_active(mask)
+    state.active_bits = sum(1 << fiber for fiber, enabled in enumerate(mask) if enabled)
     result = state.enabled_mask()
     assert result == mask
     result[0] = not result[0]
@@ -70,7 +72,7 @@ def completed_workgroups(monkeypatch):
 
   def execute_and_record(workgroup, instructions):
     original_execute(workgroup, instructions)
-    completed.append(workgroup)
+    completed.append(replace(workgroup))
 
   monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute_and_record)
   return completed
@@ -80,7 +82,7 @@ def completed_workgroups(monkeypatch):
 def test_register_layout_buffer_specs_are_immutable_and_sized(wave_size, mergedregs):
   layout = RegisterLayout(wave_size, mergedregs=mergedregs)
   expected = ({
-    'gpr': (dtypes.uint16, 2 * 64 * 4 * wave_size),
+    'gpr': (dtypes.uint32, 64 * 4 * wave_size),
     'p': (dtypes.uint32, 4 * wave_size),
     'c': (dtypes.uint32, 256 * 4),
   } if mergedregs else {
@@ -89,19 +91,20 @@ def test_register_layout_buffer_specs_are_immutable_and_sized(wave_size, mergedr
     'p': (dtypes.uint32, 4 * wave_size),
     'c': (dtypes.uint32, 256 * 4),
   })
-  assert dict(layout.buffer_specs) == expected
-  with pytest.raises(TypeError): layout.buffer_specs['c'] = expected['c']
-  assert dict(layout.buffer_specs) == expected
+  specs = layout.buffer_specs(wave_size)
+  assert dict(specs) == expected
+  with pytest.raises(TypeError): specs['c'] = expected['c']
+  assert dict(layout.buffer_specs(wave_size)) == expected
 
 @pytest.mark.parametrize('wave_size', [64, 128])
 def test_register_cells_do_not_depend_on_wave_size(wave_size):
   layout = RegisterLayout(wave_size, mergedregs=True)
-  assert layout.location(IR3Register('r', 4, 0)) == ('gpr', 32, 2)
-  assert layout.location(IR3Register('hr', 8, 0)) == ('gpr', 32, 1)
-  assert layout.location(IR3Register('hr', 8, 1)) == ('gpr', 33, 1)
-  assert layout.location(IR3Register('r', 63, 3)) == ('gpr', 510, 2)
-  assert layout.location(IR3Register('p', 0, 3)) == ('p', 3, 1)
-  assert layout.location(IR3Register('hc', 8, 1)) == ('c', 16, 1)
+  assert layout.location(IR3Register('r', 4, 0)) == ('gpr', 16, 0)
+  assert layout.location(IR3Register('hr', 8, 0)) == ('gpr', 16, 0)
+  assert layout.location(IR3Register('hr', 8, 1)) == ('gpr', 16, 16)
+  assert layout.location(IR3Register('r', 63, 3)) == ('gpr', 255, 0)
+  assert layout.location(IR3Register('p', 0, 3)) == ('p', 3, 0)
+  assert layout.location(IR3Register('hc', 8, 1)) == ('c', 16, 0)
 
 @pytest.mark.parametrize('size, dtype', [(1023, dtypes.uint32), (1024, dtypes.uint16)])
 def test_wave_rejects_mismatched_constants_before_allocating(size, dtype, monkeypatch):
@@ -117,11 +120,11 @@ def test_single_instruction_uses_current_predicate_mask():
   for fiber in range(2):
     state.write_register(dst, fiber, 99)
     state.write_register(predicate, fiber, fiber == 0)
-  state.predicate(False)
+  execute_instruction(state, IR3Instruction(0, 'predt', (), ()))
   execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(7),)))
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [7, 99]
 
-  state.predicate(True)
+  execute_instruction(state, IR3Instruction(0, 'predf', (), ()))
   execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(8),)))
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [7, 8]
 
@@ -177,7 +180,7 @@ def test_predicated_memory_checks_and_execution_use_same_mask():
     state.write_register(IR3Register('r', 0, 1), fiber, pointer >> 32)
     state.write_register(dst, fiber, 99)
     state.write_register(predicate, fiber, fiber == 0)
-  state.predicate(False)
+  execute_instruction(state, IR3Instruction(0, 'predt', (), ()))
   execute_instruction(state, IR3Instruction(6, 'ldg.u32', (dst,), (),
                                              memory=MemoryOperands(address, None, 0, 1, 4)))
   assert checked == [(ctypes.addressof(memory), 4)]
@@ -194,7 +197,7 @@ def test_captured_compare_then_float_conversion(mergedregs):
     for component, value in enumerate(values):
       state.write_register(IR3Register('r', (component + 2) // 4, (component + 2) % 4), fiber, value)
       state.write_register(IR3Register('r', (component + 6) // 4, (component + 6) % 4), fiber, f32_bits(9.0))
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
   for instruction in instructions: execute_instruction(state, instruction)
   for fiber, values in enumerate(inputs):
     output = [state.read_register(IR3Register('r', (component + 6) // 4, (component + 6) % 4), fiber) for component in range(4)]
@@ -213,7 +216,7 @@ def test_execute_captured_f16_to_f32_classes_and_inactive(mergedregs):
     state.write_register(destination, fiber, 0x12345678)
   state.write_register(source, len(values), 0x3c00)
   state.write_register(destination, len(values), 0xabcdef01)
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -237,7 +240,7 @@ def test_execute_f16_to_f32_half_constant_sources(mergedregs, constant_demotion,
   state.load_c(IR3Register('c', 0, 0), constant)
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0xabcdef01)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(1, 'cov.f16f32', (destination,), (IR3Source(source),)))
 
@@ -252,7 +255,7 @@ def test_execute_f16_to_f32_immediate_source(mergedregs):
   state = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0xabcdef01)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, instruction)
 
@@ -276,7 +279,7 @@ def test_execute_f16_to_f32_swz_alias_reads_before_write(mergedregs):
     state.write_register(first_source, fiber, first_value)
     state.write_register(second_source, fiber, second_value)
   before = [(state.read_register(first, fiber), state.read_register(second, fiber)) for fiber in range(len(values))]
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -309,7 +312,7 @@ def test_execute_captured_f32_to_f16_rtz_classes_and_inactive(mergedregs):
   state.write_register(destination, len(values), 0x3555)
   state.write_register(source, len(values), f32_bits(3.0))
   inactive = state.read_register(destination, len(values))
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -345,7 +348,7 @@ def test_execute_f32_to_f16_round_even_classes_and_inactive(mergedregs):
   state.write_register(destination, len(values), 0x3555)
   state.write_register(source, len(values), f32_bits(3.0))
   inactive = state.read_register(destination, len(values))
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -372,7 +375,7 @@ def test_execute_f32_to_f16_round_even_swz_alias(mergedregs):
     state.write_register(first_source, fiber, first_value)
     state.write_register(second_source, fiber, second_value)
   inactive = (state.read_register(first, 2), state.read_register(second, 2))
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -390,7 +393,7 @@ def test_execute_f32_to_f16_immediate_source(mergedregs):
   state = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
   state.write_register(destination, 0, 0x3555)
   state.write_register(destination, 1, 0x4666)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, instruction)
 
@@ -404,7 +407,7 @@ def test_execute_f32_to_f16_constant_source(mergedregs):
   state.load_c(source, f32_bits(65520.0))
   state.write_register(destination, 0, 0x3555)
   state.write_register(destination, 1, 0x4666)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(1, 'cov.f32f16', (destination,), (IR3Source(source),)))
 
@@ -429,7 +432,7 @@ def test_execute_f32_to_f16_swz_alias_reads_before_write(mergedregs):
     state.write_register(first_source, fiber, first_value)
     state.write_register(second_source, fiber, second_value)
   before = [(state.read_register(first, fiber), state.read_register(second, fiber)) for fiber in range(len(values))]
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -453,7 +456,7 @@ def test_execute_captured_s16_to_f32_extremes_and_inactive(mergedregs):
   state.write_register(source, len(values), 0x7fff)
   state.write_register(destination, len(values), 0xabcdef01)
   inactive = state.read_register(destination, len(values))
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -480,7 +483,7 @@ def test_execute_s16_to_f32_immediate_source(mergedregs):
   state = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0xabcdef01)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, instruction)
 
@@ -495,7 +498,7 @@ def test_execute_s16_to_f32_half_constant_source(mergedregs, constant_demotion):
   state.load_c(IR3Register('c', 0, 1 if constant_demotion else 0), 0x8001 if constant_demotion else 0x80010000)
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0xabcdef01)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(1, 'cov.s16f32', (destination,), (IR3Source(source),)))
 
@@ -519,7 +522,7 @@ def test_execute_s16_to_f32_swz_alias_reads_before_write(mergedregs):
     state.write_register(first_source, fiber, first_value & 0xffff)
     state.write_register(second_source, fiber, second_value & 0xffff)
   before = [(state.read_register(first, fiber), state.read_register(second, fiber)) for fiber in range(len(values))]
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -539,7 +542,7 @@ def test_u16_to_f16_conversion_truncates_and_preserves_inactive(mergedregs):
   for fiber, value in enumerate((2048, 2049, 2050, 2051, 99)):
     state.write_register(source, fiber, value)
     state.write_register(destination, fiber, 0x2222 if fiber == 4 else 0x1111)
-  state.set_active([True, True, True, True, False])
+  state.active_bits = 0b1111
 
   execute_instruction(state, IR3Instruction(1, 'cov.u16f16', (destination,), (IR3Source(source),),
                                              src_half=True, dst_half=True))
@@ -559,7 +562,7 @@ def test_execute_u16_to_f16_round_even_classes_and_inactive(mergedregs):
   state.write_register(source, len(values), 99)
   state.write_register(destination, len(values), 0x3333)
   inactive = state.read_register(destination, len(values))
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -577,7 +580,7 @@ def test_execute_u16_to_f16_round_even_swz_alias(mergedregs):
     state.write_register(first, fiber, first_value)
     state.write_register(second, fiber, second_value)
   inactive = (state.read_register(first, 2), state.read_register(second, 2))
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -621,7 +624,7 @@ def test_u16_to_f16_swz_conversion_reuses_rtz(mergedregs):
   for fiber, (first_value, second_value) in enumerate(values):
     state.write_register(first, fiber, first_value)
     state.write_register(second, fiber, second_value)
-  state.set_active([True, True, False])
+  state.active_bits = 0b11
 
   execute_instruction(state, instruction)
 
@@ -642,7 +645,7 @@ def test_u8_signed_conversion_masks_and_sign_extends(name, destination_kind, exp
   for fiber, value in enumerate((0x00, 0x7f, 0x80, 0xff, 0x1ff)):
     state.write_register(source, fiber, value)
     state.write_register(destination, fiber, inactive if fiber == 4 else 0x1111)
-  state.set_active([True, True, True, True, False])
+  state.active_bits = 0b1111
 
   execute_instruction(state, IR3Instruction(1, name, (destination,), (IR3Source(source),),
                                              src_half=True, dst_half=destination_kind == 'hr'))
@@ -728,7 +731,7 @@ def test_float_compare_modifiers_and_active_mask():
   for fiber, value in enumerate((-2.0, 0.0, float('nan'), 3.0)):
     state.write_register(src, fiber, f16_bits(value))
     state.write_register(dst, fiber, 7)
-  state.set_active([True, True, True, False])
+  state.active_bits = 0b111
   instruction = IR3Instruction(2, 'cmps.f', (dst,), (
     IR3Source(src, absolute=True, negate=True), IR3Source(0.0)), condition='lt')
   execute_instruction(state, instruction)
@@ -896,10 +899,9 @@ def test_execute_select_uses_nonzero_condition(name, kind):
 
   assert [state.read_register(dst, fiber) for fiber in range(len(inputs))] == [11, 44, 55, 77]
 
-def test_move_execution_uses_explicit_types_not_display_name():
+def test_move_execution_uses_decoded_conversion_types():
   source, destination = IR3Register('r', 1, 0), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(1, 'conversion', (destination,), (IR3Source(source),),
-                               src_type=mesa.TYPE_S32, dst_type=mesa.TYPE_F32)
+  instruction = IR3Instruction(1, 'cov.s32f32', (destination,), (IR3Source(source),))
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, 0xfffffffd)
   execute_instruction(state, instruction)
@@ -930,7 +932,7 @@ def test_execute_u8_to_u8_immediate_move_masks_inactive(mergedregs):
   destination = IR3Register('hr', 1, 0)
   state = WaveState(3, RegisterLayout(64, mergedregs=mergedregs))
   for fiber in range(3): state.write_register(destination, fiber, 0x1200 + fiber)
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -969,7 +971,7 @@ def test_execute_decoded_u8_swz_alias_reads_before_write(mergedregs):
     old_values.append(values)
     state.write_register(first, fiber, values[0])
     state.write_register(second, fiber, values[1])
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -986,7 +988,7 @@ def test_execute_s32_to_f32_rtz_register_overlap(mergedregs):
   state = WaveState(len(values) + 1, RegisterLayout(64, mergedregs=mergedregs))
   for fiber, value in enumerate(values): state.write_register(source, fiber, value)
   state.write_register(source, len(values), 0x12345678)
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, instruction)
 
@@ -1003,7 +1005,7 @@ def test_execute_s32_to_f32_rtz_immediate(mergedregs, code, value):
   state = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0x12345678)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, instruction)
 
@@ -1018,7 +1020,7 @@ def test_execute_s32_to_f32_rtz_constant(mergedregs):
   state.load_c(IR3Register('c', 0, 0), -16777219)
   state.write_register(destination, 0, 0x12345678)
   state.write_register(destination, 1, 0x12345678)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, instruction)
 
@@ -1034,7 +1036,7 @@ def test_execute_s32_to_f32_rtz_swz_alias_reads_before_write(mergedregs):
   for fiber, (first_value, second_value) in enumerate(values):
     state.write_register(first, fiber, first_value)
     state.write_register(second, fiber, second_value)
-  state.set_active([True, True, True, False])
+  state.active_bits = 0b111
 
   execute_instruction(state, instruction)
 
@@ -1070,7 +1072,7 @@ def test_execute_cat1_swz_swaps_and_preserves_inactive(mergedregs):
     values = (0x10000000 + fiber, 0x20000000 + fiber)
     old_values.append(dict(zip(destinations, values, strict=True)))
     for register, value in old_values[-1].items(): state.write_register(register, fiber, value)
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -1099,7 +1101,7 @@ def test_execute_cat1_gat_sct_cross_component(code, expected_dsts, expected_srcs
     values = {register: (fiber << 16) + index + 1 for index, register in enumerate(all_registers)}
     old_values.append(values)
     for register, value in values.items(): state.write_register(register, fiber, value)
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -1124,7 +1126,7 @@ def test_execute_cat1_swz_half_full_alias_snapshots_sources(mergedregs):
     if not mergedregs: state.write_register(destination0, fiber, 0x11111111)
     state.write_register(destination1, fiber, 0x22222222)
     old_destination0.append((high << 16) | low if mergedregs else 0x11111111)
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -1144,7 +1146,7 @@ def test_execute_cat1_swz_half_swap(mergedregs):
   for fiber, values in enumerate(((1, 2), (3, 4), (5, 6))):
     state.write_register(first, fiber, values[0])
     state.write_register(second, fiber, values[1])
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -1301,7 +1303,7 @@ def test_execute_absneg_f_bit_modifiers_and_inactive_lane(mergedregs, half):
     state.write_register(source, 1, source_bits)
     state.write_register(destination, 0, 0x3555 if half else f32_bits(7.0))
     state.write_register(destination, 1, 0x3555 if half else f32_bits(7.0))
-    state.set_active([True, False])
+    state.active_bits = 0b1
 
     execute_instruction(state, instruction)
 
@@ -1321,7 +1323,7 @@ def test_execute_absneg_s_modifiers_signed_width_conversion(mergedregs, source_h
   state = WaveState(len(source_values), RegisterLayout(64, mergedregs=mergedregs))
   source_mask, destination_mask = (1 << source_bits) - 1, (1 << destination_bits) - 1
   for fiber, value in enumerate(source_values): state.write_register(source, fiber, value & source_mask)
-  state.set_active([True, True, True, True, True, False])
+  state.active_bits = 0b11111
 
   for absolute, negate in ((False, False), (True, False), (False, True), (True, True)):
     for fiber in range(len(source_values)):
@@ -1357,7 +1359,7 @@ def test_execute_absneg_s_source_forms(mergedregs, source_form):
   destination = IR3Register('r', 0, 0)
   state.write_register(destination, 0, 0x22222222)
   state.write_register(destination, 1, 0x22222222)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(
     2, 'absneg.s', (destination,), (IR3Source(source, absolute=True, negate=True),),
@@ -1433,7 +1435,7 @@ def test_execute_floor_classes_and_inactive_lane(mergedregs, half):
     state.write_register(destination, fiber, 0x3555 if half else f32_bits(7.0))
   state.write_register(source, len(values), bits(1.5))
   state.write_register(destination, len(values), 0x3555 if half else f32_bits(7.0))
-  state.set_active([True] * len(values) + [False])
+  state.active_bits = (1 << len(values)) - 1
 
   execute_instruction(state, IR3Instruction(2, 'floor.f', (destination,), (IR3Source(source),),
                                              src_half=half, dst_half=half))
@@ -1481,7 +1483,7 @@ def test_execute_captured_floor_modifier_and_repeat(mergedregs):
   for fiber, value in enumerate((-3.75, -0.5, -3.75)):
     state.write_register(source, fiber, f32_bits(value))
     state.write_register(destination, fiber, f32_bits(7.0))
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   # The captured form is scalar; repeat and source modifiers use the same path.
   execute_instruction(state, instruction)
@@ -1543,7 +1545,7 @@ def test_execute_sin_repeat_and_inactive(mergedregs):
     for component, value in enumerate(values):
       state.write_register(IR3Register('r', 1, component), fiber, f32_bits(value))
       state.write_register(IR3Register('r', 0, component), fiber, f32_bits(7.0))
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, instruction)
 
@@ -1563,7 +1565,7 @@ def test_execute_captured_sqrt(mergedregs):
   for fiber, value in enumerate([0.0, -1.0, 2.0, 4.0, 9.0]):
     state.write_register(source, fiber, f32_bits(value))
     state.write_register(destination, fiber, f32_bits(7.0))
-  state.set_active([True, True, True, True, False])
+  state.active_bits = 0b1111
 
   execute_instruction(state, instruction)
 
@@ -1578,7 +1580,7 @@ def test_execute_captured_reciprocal(mergedregs):
   state = WaveState(len(inputs), RegisterLayout(64, mergedregs=mergedregs))
   register = IR3Register('r', 3, 0)
   for fiber, value in enumerate(inputs): state.write_register(register, fiber, f32_bits(value))
-  state.set_active([True] * 7 + [False])
+  state.active_bits = 0b1111111
 
   execute_instruction(state, instruction)
 
@@ -1618,7 +1620,7 @@ def test_execute_captured_log2_repeat_and_inactive(mergedregs):
   for fiber in range(5):
     for register, value in zip(source_registers, inputs, strict=True): state.write_register(register, fiber, f32_bits(value))
     for register in destination_registers: state.write_register(register, fiber, f32_bits(7.0))
-  state.set_active([True, True, True, True, False])
+  state.active_bits = 0b1111
 
   execute_instruction(state, instruction)
 
@@ -1779,7 +1781,7 @@ def test_execute_min_u_unsigned_boundaries_and_inactive(mergedregs, half):
   for fiber, (left_value, right_value) in enumerate(values):
     state.write_register(left, fiber, inactive if fiber == 3 else left_value)
     state.write_register(right, fiber, right_value)
-  state.set_active([True, True, True, False, True])
+  state.active_bits = 0b10111
 
   execute_instruction(state, instruction)
 
@@ -1813,7 +1815,7 @@ def test_execute_mad_f32_rounds_product_before_add():
 
   assert state.read_register(destination, 0) == f32_bits(0.0)
 
-def test_execute_mad_f32_reuses_wave_scratch_across_masked_calls():
+def test_execute_mad_f32_preserves_values_across_masked_calls():
   destination, left, right, addend = (IR3Register('r', number, 0) for number in range(4))
   instruction = IR3Instruction(3, 'mad.f32', (destination,), tuple(
     IR3Source(register) for register in (left, right, addend)), src_half=False, dst_half=False)
@@ -1822,18 +1824,14 @@ def test_execute_mad_f32_reuses_wave_scratch_across_masked_calls():
     for source, value in zip((left, right, addend), values, strict=True): state.write_register(source, fiber, f32_bits(value))
 
   execute_instruction(state, instruction)
-  scratch = state.mad_scratch
-  assert scratch.as_memoryview(force_zero_copy=True).cast('f')[0] == 6.0
   assert [state.read_register(destination, fiber) for fiber in range(3)] == [f32_bits(value) for value in (7.0, 22.0, 45.0)]
 
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
   for fiber, values in enumerate(((8.0, 2.0, 10.0), (9.0, 3.0, 20.0), (10.0, 4.0, 30.0))):
     for source, value in zip((left, right, addend), values, strict=True): state.write_register(source, fiber, f32_bits(value))
 
   execute_instruction(state, instruction)
 
-  assert state.mad_scratch is scratch
-  assert scratch.as_memoryview(force_zero_copy=True).cast('f')[0] == 16.0
   assert [state.read_register(destination, fiber) for fiber in range(3)] == [f32_bits(value) for value in (26.0, 22.0, 70.0)]
 
 def test_execute_mad_f32_repeat_advances_repeated_source_and_destination():
@@ -2066,7 +2064,7 @@ def test_execute_constant_folded_source_preserves_argument_binding(wave_size, me
   state = WaveState(2, RegisterLayout(wave_size, mergedregs=mergedregs))
   for fiber in range(2): state.write_register(destination, fiber, 0xdeadbeef)
   state.load_c(IR3Register('c', 0, 0), constant)
-  state.set_active(active)
+  state.active_bits = sum(1 << fiber for fiber, enabled in enumerate(active) if enabled)
 
   if batched: IR3Program((instruction, IR3Instruction(0, 'end', (), ()))).execute(state)
   else: execute_instruction(state, instruction)
@@ -2150,7 +2148,7 @@ def test_uop_copy_reconstructs_merged_register_and_preserves_inactive_lane(wave_
     state.write_register(source_low, fiber, low)
     state.write_register(source_high, fiber, high)
     state.write_register(destination, fiber, initial_destination)
-  state.set_active([True, False, True])
+  state.active_bits = 0b101
 
   execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(source),)))
 
@@ -2372,7 +2370,7 @@ def test_execute_global_u8_load():
     memory=MemoryOperands(address, None, 0, 1, 1)))
 
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [0xff, 0x80]
-  assert checked == [(base, 2)]
+  assert checked == [(base, 1), (base + 1, 1)]
 
 def test_inactive_fiber_does_not_check_global_address():
   memory = (ctypes.c_uint8 * 1)(0x7f)
@@ -2385,7 +2383,7 @@ def test_inactive_fiber_does_not_check_global_address():
   state.write_register(IR3Register('r', 0, 1), 0, base >> 32)
   state.write_register(address, 1, 0xffffffff)
   state.write_register(IR3Register('r', 0, 1), 1, 0xffffffff)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(
     category=6, name='ldg.u8', dsts=(destination,), srcs=(),
@@ -2410,10 +2408,10 @@ def test_execute_global_u8_store():
     memory=MemoryOperands(address, value, 0, 1, 1)))
 
   assert list(memory) == [0xab, 0xcd]
-  assert checked == [(base, 2)]
+  assert checked == [(base, 1), (base + 1, 1)]
 
 @pytest.mark.parametrize('mergedregs', [False, True])
-def test_global_bounds_falls_back_for_scattered_allocations(mergedregs):
+def test_global_checks_scattered_allocations(mergedregs):
   first = (ctypes.c_uint8 * 1)(0x11)
   second = (ctypes.c_uint8 * 1)(0x22)
   first_base, second_base = ctypes.addressof(first), ctypes.addressof(second)
@@ -2435,10 +2433,7 @@ def test_global_bounds_falls_back_for_scattered_allocations(mergedregs):
                                              memory=MemoryOperands(address, None, 0, 1, 1)))
 
   assert [state.read_register(destination, fiber) for fiber in range(2)] == [0x11, 0x22]
-  envelope = (min(first_base, second_base), abs(first_base - second_base) + 1)
-  assert checked[0] == envelope
-  assert set(checked[1:]) == {(first_base, 1), (second_base, 1)}
-  assert len(checked) == 3
+  assert checked == [(first_base, 1), (second_base, 1)]
 
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_global_bounds_rejects_hole_before_memory_runner(mergedregs):
@@ -2458,11 +2453,11 @@ def test_global_bounds_rejects_hole_before_memory_runner(mergedregs):
     state.write_register(IR3Register('r', 0, 1), fiber, pointer >> 32)
     state.write_register(destination, fiber, 0x77)
 
-  with pytest.raises(ValueError, match='ldg.u8 fiber 1 uses invalid address'):
+  with pytest.raises(ValueError, match='PC 0, fiber 1'):
     execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
                                                memory=MemoryOperands(address, None, 0, 1, 1)))
 
-  assert checked == [(base, hole - base + 1), (base, 1), (hole, 1)]
+  assert checked == [(base, 1), (hole, 1)]
   assert memory[0] == 0x42
   assert [state.read_register(destination, fiber) for fiber in range(2)] == [0x77, 0x77]
 
@@ -2479,7 +2474,7 @@ def test_global_bounds_ignores_inactive_invalid_lane(mergedregs):
   state.write_register(address, 1, 0)
   state.write_register(IR3Register('r', 0, 1), 1, 0)
   state.write_register(destination, 1, 0x66)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
                                              memory=MemoryOperands(address, None, 0, 1, 1)))
@@ -2523,7 +2518,7 @@ def test_global_bounds_rejects_uint64_tail_overflow(mergedregs):
   state.write_register(IR3Register('r', 0, 1), 0, 0xffffffff)
   state.write_register(destination, 0, 0x66)
 
-  with pytest.raises(ValueError, match='ldg.u16 fiber 0 uses invalid address'):
+  with pytest.raises(ValueError, match='PC 0, fiber 0'):
     execute_instruction(state, IR3Instruction(6, 'ldg.u16', (destination,), (),
                                                memory=MemoryOperands(address, None, 0, 1, 2)))
 
@@ -2574,7 +2569,7 @@ def test_execute_global_half_memory_honors_predication(name):
   state.write_register(value, 1, 0x1234)
   state.write_register(destination, 0, 0x1111)
   state.write_register(destination, 1, 0x2222)
-  state.set_active([True, False])
+  state.active_bits = 0b1
 
   execute_instruction(state, IR3Instruction(6, name, (), (), memory=MemoryOperands(address, value, 0, 1, 2)))
   execute_instruction(state, IR3Instruction(6, name.replace('stg', 'ldg'), (destination,), (),
@@ -2643,7 +2638,7 @@ def test_execute_private_u32_roundtrip_uses_register_address(mergedregs, per_wav
     assert bytes(backing[physical:physical + 4]) == values[fiber].to_bytes(4, 'little')
   assert checked == [(base, per_sp), (base, per_sp)]
 
-def test_private_runner_cache_ignores_backing_pointer_but_not_operation():
+def test_private_operations_use_each_waves_backing():
   per_item, per_sp = 512, 512 * 128 * 16
   backing1 = (ctypes.c_uint8 * per_sp)()
   backing2 = (ctypes.c_uint8 * per_sp)()
@@ -2656,16 +2651,6 @@ def test_private_runner_cache_ignores_backing_pointer_but_not_operation():
   u32_2 = IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, full_value, 0, 1, 4))
   u16 = IR3Instruction(6, 'stp.u16', (), (), memory=MemoryOperands(address, half_value, 0, 1, 2))
 
-  program = IR3Program((u32_1, IR3Instruction(0, 'end', (), ())))
-  blocks1, _ = program._get_block(WaveState(1, layout, private_memory=private1), None)
-  blocks2, _ = program._get_block(WaveState(1, layout, private_memory=private2), None)
-  blocks_u16, _ = IR3Program((u16,))._get_block(WaveState(1, layout, private_memory=private1), None)
-  (runner1, _, _), = blocks1
-  (runner2, _, _), = blocks2
-  (runner_u16, _, _), = blocks_u16
-  assert runner1 is runner2
-  assert runner_u16 is not runner1
-
   state1 = WaveState(1, layout, private_memory=private1)
   state1.write_register(address, 0, 0)
   state1.write_register(full_value, 0, 0x11223344)
@@ -2675,6 +2660,10 @@ def test_private_runner_cache_ignores_backing_pointer_but_not_operation():
   state2.write_register(full_value, 0, 0xaabbccdd)
   execute_instruction(state2, u32_2)
   assert bytes(backing1[:4]) == bytes.fromhex('44332211')
+  assert bytes(backing2[:4]) == bytes.fromhex('ddccbbaa')
+  state1.write_register(half_value, 0, 0x7788)
+  execute_instruction(state1, u16)
+  assert bytes(backing1[:4]) == bytes.fromhex('88772211')
   assert bytes(backing2[:4]) == bytes.fromhex('ddccbbaa')
 
 @pytest.mark.parametrize('per_wave', [False, True])
@@ -2809,11 +2798,11 @@ def test_private_memory_rejects_invalid_backing_and_wave_without_native_access()
   for fiber in range(2):
     state.write_register(address, fiber, 0)
     state.write_register(value, fiber, 0x12345678)
-  state.set_active([True, False])
+  state.active_bits = 0b1
   execute_instruction(state, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
   assert bytes(backing[:4]) == bytes.fromhex('78563412')
 
-  state.set_active([True, True])
+  state.active_bits = 0b11
   with pytest.raises(ValueError, match='outside per-SP'):
     execute_instruction(state, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
   assert bytes(backing[4:]) == bytes.fromhex('cccccccc')
@@ -2822,7 +2811,7 @@ def test_private_memory_rejects_invalid_backing_and_wave_without_native_access()
 
   def unexpected_owner_check(_start, _size): raise AssertionError('inactive private instruction checked owner')
   inactive = WaveState(1, RegisterLayout(64), check_range=unexpected_owner_check, private_memory=private)
-  inactive.set_active([False])
+  inactive.active_bits = 0
   execute_instruction(inactive, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
 
 def test_execute_repeat_advances_selected_registers():
@@ -2872,7 +2861,7 @@ def test_workgroup_barrier_shares_local_memory(mergedregs):
   assert consumer.read_register(result, 0) == 0x12345678
 
 def test_dispatch_splits_workgroups_into_waves(completed_workgroups):
-  execute_dispatch(Dispatch(bytes.fromhex('0000000000000003'), (2, 1, 1), (65, 1, 1), RegisterLayout(64)))
+  Dispatch(Shader(code=bytes.fromhex('0000000000000003'), layout=RegisterLayout(64)), (2, 1, 1), (65, 1, 1)).execute()
   workgroups = completed_workgroups
 
   assert all(isinstance(workgroup, DispatchedWorkgroup) for workgroup in workgroups)
@@ -2880,13 +2869,11 @@ def test_dispatch_splits_workgroups_into_waves(completed_workgroups):
   assert tuple(tuple(wave.fiber_count for wave in workgroup.waves) for workgroup in workgroups) == ((64, 1), (64, 1))
   assert all(wave.wave_size == 64 for workgroup in workgroups for wave in workgroup.waves)
 
-def test_dispatch_rejects_empty_local_dimension():
-  with pytest.raises(ValueError, match='local size'):
-    Dispatch(bytes.fromhex('0000000000000003'), (1, 1, 1), (64, 0, 1), RegisterLayout(64))
+def test_dispatch_construction_does_not_execute():
+  assert Dispatch(Shader(code=b'', layout=RegisterLayout(64)), (1, 1, 1), (64, 0, 1)).local_size == (64, 0, 1)
 
-def test_dispatch_rejects_invalid_a6xx_wave_size():
-  with pytest.raises(ValueError, match='wave size'):
-    Dispatch(bytes.fromhex('0000000000000003'), (1, 1, 1), (64, 1, 1), RegisterLayout(32))
+def test_layout_construction_is_data_only():
+  assert RegisterLayout(32).wave_size == 32
 
 @pytest.mark.parametrize('overrides, error', [
   ({'local_size': (1, 1)}, 'local size'),
@@ -2899,21 +2886,24 @@ def test_dispatch_rejects_invalid_a6xx_wave_size():
   ({'local_id_register': 61}, 'register number'),
   ({'workgroup_id_register': 64}, 'register number'),
 ])
-def test_dispatch_validates_inputs_before_preparing(overrides, error, monkeypatch):
+def test_dispatch_construction_does_not_prepare(overrides, error, monkeypatch):
   def unexpected_decode(code): raise AssertionError('decoded an invalid dispatch')
   def unexpected_allocation(*args, **kwargs): raise AssertionError('allocated an invalid dispatch')
   monkeypatch.setattr('test.mockgpu.qcom.emu.decode_ir3', unexpected_decode)
   monkeypatch.setattr('test.mockgpu.qcom.emu.Buffer', unexpected_allocation)
   inputs = {'workgroup_count': (1, 1, 1), 'local_size': (1, 1, 1), **overrides}
-  with pytest.raises(ValueError, match=error): Dispatch(code=b'', layout=RegisterLayout(64), **inputs)
+  dimensions = {name: inputs.pop(name) for name in ('workgroup_count', 'local_size')}
+  dispatch = Dispatch(Shader(code=b'', layout=RegisterLayout(64), **inputs), **dimensions)
+  for name, value in inputs.items(): assert getattr(dispatch.shader, name) == value
+  for name, value in dimensions.items(): assert getattr(dispatch, name) == value
 
 def test_dispatch_initializes_unloaded_constants(monkeypatch):
   buffer = Buffer('CPU', 1024, dtypes.uint32).ensure_allocated()
-  raw = buffer.as_memoryview(force_zero_copy=True)
+  raw = buffer.as_memoryview(allow_zero_copy=True)
   raw[:] = b'\xa5' * raw.nbytes
   monkeypatch.setattr(qcom_emu, 'Buffer', lambda *args: buffer)
-  dispatch = Dispatch(b'', (1, 1, 1), (1, 1, 1), RegisterLayout(64), constants=(7, 11), workgroup_size_constant=4)
-  words = tuple(dispatch.constant_buf.as_memoryview(force_zero_copy=True).cast('I'))
+  dispatch = Dispatch(Shader(code=b'', layout=RegisterLayout(64), constants=(7, 11), workgroup_size_constant=4), (1, 1, 1), (1, 1, 1))
+  words = tuple(dispatch.constant_buf.as_memoryview(allow_zero_copy=True).cast('I'))
   assert words == (7, 11, 0, 0, 1, 1, 1) + (0,) * (1024 - 7)
 
 def test_dispatch_prepares_shared_inputs_once(monkeypatch, completed_workgroups):
@@ -2923,11 +2913,11 @@ def test_dispatch_prepares_shared_inputs_once(monkeypatch, completed_workgroups)
     return decode_ir3(code)
   monkeypatch.setattr('test.mockgpu.qcom.emu.decode_ir3', decode)
   code = bytes.fromhex('0000000000c02c200000000000000003')  # mov.u32u32 r0.x, c0.x; end
-  dispatch = Dispatch(code, (2, 1, 1), (65, 1, 1), RegisterLayout(64), constants=(7,))
+  dispatch = Dispatch(Shader(code=code, layout=RegisterLayout(64), constants=(7,)), (2, 1, 1), (65, 1, 1))
   assert not decoded
   program, constants = dispatch.program, dispatch.constant_buf
   def check_range(address, size): pass
-  execute_dispatch(dispatch, check_range)
+  dispatch.execute(check_range)
   groups = completed_workgroups
   assert decoded == [code]
   assert dispatch.program is program
@@ -2939,8 +2929,12 @@ def test_dispatch_prepares_shared_inputs_once(monkeypatch, completed_workgroups)
       assert all(wave.read_register(IR3Register('r', 0, 0), fiber) == 7 for fiber in range(wave.fiber_count))
 
 def test_dispatch_loads_constants_into_every_wave(completed_workgroups):
-  execute_dispatch(Dispatch(
-    bytes.fromhex('0000000000000003'), (1, 1, 1), (65, 1, 1), RegisterLayout(64), constants=(0x12345678, 0x9abcdef0)))
+  Dispatch(
+    Shader(
+      code=bytes.fromhex('0000000000000003'),
+      layout=RegisterLayout(64),
+      constants=(0x12345678, 0x9abcdef0),
+    ), (1, 1, 1), (65, 1, 1)).execute()
   workgroup, = completed_workgroups
   for wave in workgroup.waves:
     assert wave.read_c(IR3Register('c', 0, 0)) == 0x12345678
@@ -2949,19 +2943,26 @@ def test_dispatch_loads_constants_into_every_wave(completed_workgroups):
 @pytest.mark.parametrize('wave_size', [64, 128])
 @pytest.mark.parametrize('mergedregs', [False, True])
 @pytest.mark.parametrize('constant_demotion', [False, True])
-def test_dispatch_shares_inputs_but_not_execution_state(wave_size, mergedregs, constant_demotion, completed_workgroups):
+def test_dispatch_shares_inputs_but_isolates_concurrent_waves(wave_size, mergedregs, constant_demotion, completed_workgroups, monkeypatch):
+  # Exercise hardware-wave storage separately from the workgroup-batching scheduler.
+  monkeypatch.setattr('test.mockgpu.qcom.emu._EXECUTION_BATCH_LANES', 1)
   # mov.u32u32 r0.x, c0.x; end. Constants must be ready before the first wave runs.
   code = bytes.fromhex('0000000000c02c200000000000000003')
   local_size = (wave_size + 1, 1, 1)
-  dispatch = Dispatch(code, (2, 1, 1), local_size, RegisterLayout(wave_size, mergedregs, constant_demotion),
-                      constants=(11, -1, 7, 8, 9), workgroup_size_constant=2)
-  execute_dispatch(dispatch)
+  dispatch = Dispatch(
+    Shader(
+      code=code,
+      layout=RegisterLayout(wave_size, mergedregs, constant_demotion),
+      constants=(11, -1, 7, 8, 9),
+      workgroup_size_constant=2,
+    ), (2, 1, 1), local_size)
+  dispatch.execute()
   groups = completed_workgroups
   waves = [wave for group in groups for wave in group.waves]
   first = waves[0]
   assert [wave.fiber_count for wave in waves] == [wave_size, 1, wave_size, 1]
   assert all(wave.layout is first.layout for wave in waves)
-  assert first.layout is dispatch.layout
+  assert first.layout is dispatch.shader.layout
   assert first.layout == RegisterLayout(wave_size, mergedregs, constant_demotion)
   assert all(wave.buffers['c'] is first.buffers['c'] for wave in waves)
   assert first.buffers['c'] is dispatch.constant_buf
@@ -2970,26 +2971,25 @@ def test_dispatch_shares_inputs_but_not_execution_state(wave_size, mergedregs, c
     assert tuple(wave.read_c(IR3Register('c', index // 4, index % 4)) for index in range(5)) == (11, 0xffffffff, *local_size)
     assert all(wave.read_register(IR3Register('r', 0, 0), fiber) == 11 for fiber in range(wave.fiber_count))
     with pytest.raises(TypeError, match='read-only'): wave.load_c(IR3Register('c', 0, 0), 99)
+  assert groups[0].waves == groups[1].waves
+  waves = groups[0].waves
   for kind in first.buffers:
     if kind != 'c': assert len({id(wave.buffers[kind]) for wave in waves}) == len(waves)
-  assert len({id(wave.active_buf) for wave in waves}) == len(waves)
+  waves[0].predicate_bits = 0
+  assert all(wave.predicate_bits == (1 << wave_size) - 1 for wave in waves[1:])
   first.write_register(IR3Register('r', 0, 0), 0, 99)
   assert all(wave.read_register(IR3Register('r', 0, 0), 0) == 11 for wave in waves[1:])
-  first.set_active([False] * first.fiber_count)
-  assert all(all(wave.active) for wave in waves[1:])
+  first.active_bits = 0
+  assert all(wave.active_bits == (1 << wave.fiber_count) - 1 for wave in waves[1:])
 
-  assert groups[0].local_memory is not groups[1].local_memory
-  first_local, second_local = (group.local_memory.as_memoryview(force_zero_copy=True) for group in groups)
-  second_local[0] = 22
-  first_local[0] = 33
-  assert second_local[0] == 22
+  assert groups[0].local_memory is groups[1].local_memory
 
 def test_separate_dispatches_keep_separate_constants(completed_workgroups):
   code = bytes.fromhex('0000000000c02c200000000000000003')
-  execute_dispatch(Dispatch(code, (1, 1, 1), (1, 1, 1), RegisterLayout(64), constants=(7,)))
+  Dispatch(Shader(code=code, layout=RegisterLayout(64), constants=(7,)), (1, 1, 1), (1, 1, 1)).execute()
   first, = completed_workgroups
   completed_workgroups.clear()
-  execute_dispatch(Dispatch(code, (1, 1, 1), (1, 1, 1), RegisterLayout(64), constants=(9,)))
+  Dispatch(Shader(code=code, layout=RegisterLayout(64), constants=(9,)), (1, 1, 1), (1, 1, 1)).execute()
   second, = completed_workgroups
   assert first.waves[0].buffers['c'] is not second.waves[0].buffers['c']
   for group, expected in ((first, 7), (second, 9)):
@@ -2997,8 +2997,7 @@ def test_separate_dispatches_keep_separate_constants(completed_workgroups):
     assert group.waves[0].read_register(IR3Register('r', 0, 0), 0) == expected
 
 def test_dispatch_initializes_local_identifiers_across_waves(completed_workgroups):
-  execute_dispatch(Dispatch(
-    bytes.fromhex('0000000000000003'), (1, 1, 1), (4, 3, 6), RegisterLayout(64), local_id_register=5))
+  Dispatch(Shader(code=bytes.fromhex('0000000000000003'), layout=RegisterLayout(64), local_id_register=5), (1, 1, 1), (4, 3, 6)).execute()
   workgroup, = completed_workgroups
   first, second = workgroup.waves
 
@@ -3006,52 +3005,65 @@ def test_dispatch_initializes_local_identifiers_across_waves(completed_workgroup
   assert tuple(first.read_register(IR3Register('r', 5, component), 63) for component in range(3)) == (3, 0, 5)
   assert tuple(second.read_register(IR3Register('r', 5, component), 0) for component in range(3)) == (0, 1, 5)
 
-def test_dispatch_initializes_workgroup_identifiers(completed_workgroups):
-  execute_dispatch(Dispatch(
-    bytes.fromhex('0000000000000003'), (2, 2, 1), (65, 1, 1), RegisterLayout(64), workgroup_id_register=6))
-  workgroups = completed_workgroups
-
-  for workgroup in workgroups:
+def test_dispatch_initializes_workgroup_identifiers(monkeypatch):
+  observed = []
+  original = DispatchedWorkgroup.execute
+  def execute(workgroup, program):
     for wave in workgroup.waves:
+      assert wave.pc == 0 and not wave.done and wave.active_bits == (1 << wave.fiber_count) - 1
+      assert not wave.parked and wave.predicate_bits == (1 << wave.wave_size) - 1
       for fiber in range(wave.fiber_count):
         assert tuple(wave.read_register(IR3Register('r', 6, component), fiber) for component in range(3)) == workgroup.workgroup_id
+    original(workgroup, program)
+    observed.append(workgroup.workgroup_id)
+    for wave in workgroup.waves:
+      wave.active_bits = 0
+      wave.parked[1] = 1
+      wave.predicate_bits = 0
+  monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute)
+  Dispatch(Shader(code=bytes.fromhex('0000000000000003'), layout=RegisterLayout(64), workgroup_id_register=6), (2, 2, 1), (65, 1, 1)).execute()
+  assert observed == [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)]
 
 def test_dispatch_initializes_workgroup_size_constant(completed_workgroups):
-  execute_dispatch(Dispatch(
-    bytes.fromhex('0000000000000003'), (1, 1, 1), (65, 3, 2), RegisterLayout(64),
-    constants=(0,) * 11, workgroup_size_constant=8))
+  Dispatch(
+    Shader(
+      code=bytes.fromhex('0000000000000003'),
+      layout=RegisterLayout(64),
+      constants=(0,) * 11,
+      workgroup_size_constant=8,
+    ), (1, 1, 1), (65, 3, 2)).execute()
   workgroup, = completed_workgroups
 
   for wave in workgroup.waves:
     assert tuple(wave.read_c(IR3Register('c', index // 4, index % 4)) for index in range(8, 11)) == (65, 3, 2)
 
 def test_execute_dispatch_releases_completed_workgroups(monkeypatch):
+  monkeypatch.setattr('test.mockgpu.qcom.emu._EXECUTION_BATCH_LANES', 8)
   code = bytes.fromhex('0000000000c02c200000000000000003')  # mov.u32u32 r0.x, c0.x; end
-  completed_refs: list[weakref.ReferenceType[DispatchedWorkgroup]] = []
-  wave_refs: list[weakref.ReferenceType[WaveState]] = []
+  completed_refs: list[weakref.ReferenceType[WorkgroupBatch]] = []
+  wave_refs: list[weakref.ReferenceType[BatchState]] = []
   local_memory_refs: list[weakref.ReferenceType[Buffer]] = []
   live_counts: list[int] = []
   wave_live_counts: list[int] = []
   local_memory_live_counts: list[int] = []
   observed: list[tuple[tuple[int, int, int], int | None]] = []
-  original_execute = DispatchedWorkgroup.execute
+  original_execute = WorkgroupBatch.execute_batch
 
-  def execute_and_observe(workgroup, instructions):
-    original_execute(workgroup, instructions)
+  def execute_and_observe(workgroup, groups, instructions):
+    original_execute(workgroup, groups, instructions)
     completed_refs.append(weakref.ref(workgroup))
-    wave_refs.extend(weakref.ref(wave) for wave in workgroup.waves)
+    wave_refs.append(weakref.ref(workgroup.state))
     local_memory_refs.append(weakref.ref(workgroup.local_memory))
-    live_counts.append(sum(reference() is not None for reference in completed_refs))
-    wave_live_counts.append(sum(reference() is not None for reference in wave_refs))
-    local_memory_live_counts.append(sum(reference() is not None for reference in local_memory_refs))
-    observed.append((workgroup.workgroup_id, workgroup.waves[0].read_register(IR3Register('r', 0, 0), 0)
-                     if workgroup.waves else None))
+    live_counts.append(len({id(reference()) for reference in completed_refs if reference() is not None}))
+    wave_live_counts.append(len({id(reference()) for reference in wave_refs if reference() is not None}))
+    local_memory_live_counts.append(len({id(reference()) for reference in local_memory_refs if reference() is not None}))
+    observed.append((groups[0], workgroup.state.read_register(IR3Register('r', 0, 0), 0)))
 
-  monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute_and_observe)
-  execute_dispatch(Dispatch(code, (32, 1, 1), (1, 1, 1), RegisterLayout(64), constants=(7,)))
+  monkeypatch.setattr(WorkgroupBatch, 'execute_batch', execute_and_observe)
+  Dispatch(Shader(code=code, layout=RegisterLayout(64), constants=(7,)), (32, 1, 1), (1, 1, 1)).execute()
   gc.collect()
 
-  assert observed == [((x, 0, 0), 7) for x in range(32)]
+  assert observed == [((x, 0, 0), 7) for x in range(0, 32, 8)]
   assert max(live_counts) <= 2
   assert max(wave_live_counts) <= 2
   assert max(local_memory_live_counts) <= 2
@@ -3062,7 +3074,7 @@ def test_execute_dispatch_releases_completed_workgroups(monkeypatch):
 def test_wave_starts_with_all_fibers_active():
   wave = WaveState(3, RegisterLayout(64))
   assert wave.pc == 0
-  assert wave.active == [True, True, True]
+  assert wave.active_bits == 0b111
   assert wave.parked == {}
   assert not wave.done
 
@@ -3079,9 +3091,36 @@ def test_inactive_fiber_cannot_write_register():
   wave.write_register(left, 1, 2)
   wave.write_register(right, 0, 10)
   wave.write_register(right, 1, 20)
-  wave.set_active([True, False])
+  wave.active_bits = 0b1
 
   execute_instruction(wave, instruction)
 
   assert wave.read_register(dst, 0) == 11
   assert wave.read_register(dst, 1) == 200
+
+@pytest.mark.parametrize('per_wave', [False, True])
+@pytest.mark.parametrize('load', [False, True])
+@pytest.mark.parametrize('invalid_offset', [-1, 16])
+def test_private_fault_prevents_all_lane_effects(per_wave, load, invalid_offset):
+  backing = (ctypes.c_uint8 * (16 * 128 * 16))(*([0xcc] * (16 * 128 * 16)))
+  private = PrivateMemory(ctypes.addressof(backing), 16, len(backing), per_wave)
+  wave = WaveState(2, RegisterLayout(64), private_memory=private)
+  address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
+  # Use a signed instruction offset to exercise negative addresses without wrapping the register.
+  immediate = min(invalid_offset, 0)
+  wave.write_register(address, 0, -immediate)
+  wave.write_register(address, 1, invalid_offset - immediate)
+  for fiber in range(2): wave.write_register(value, fiber, 0x12345678)
+  instruction = IR3Instruction(6, 'ldp.u32' if load else 'stp.u32', (value,) if load else (), (),
+                               memory=MemoryOperands(address, None if load else value, immediate, 1, 4))
+  with pytest.raises(ValueError, match='outside per-item'):
+    execute_instruction(wave, instruction)
+  assert bytes(backing) == bytes([0xcc]) * len(backing)
+  assert [wave.read_register(value, fiber) for fiber in range(2)] == [0x12345678] * 2
+
+  # Inactive bad addresses must not fault.
+  wave.active_bits = 1
+  execute_instruction(wave, instruction)
+  assert wave.read_register(value, 1) == 0x12345678
+  if load: assert wave.read_register(value, 0) == 0xcccccccc
+  else: assert bytes(backing[:4]) == bytes.fromhex('78563412')

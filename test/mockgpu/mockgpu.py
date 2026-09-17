@@ -12,6 +12,12 @@ drivers = [cls() for t in DEV.value if (cls:={"MOCKPCI+AMD": AMDriver, "MOCKKFD+
                                               "MOCK+NV": NVDriver, "MOCK+QCOM": QCOMDriver}.get(f"{t.interface}+{t.device}"))]
 tracked_fds: dict[int, typing.Any] = {}
 
+def _ioctl(fd: int, request: int, argp: int) -> int:
+  if (file := tracked_fds.get(fd)) is None: return libc.dll.ioctl(fd, request, ctypes.c_void_p(argp))
+  result = file.ioctl(fd, request, argp)
+  if isinstance(file.driver, QCOMDriver): file.driver._drain()
+  return result
+
 original_memoryview = builtins.memoryview
 class TrackedMemoryView:
   def __init__(self, data, rcb, wcb):

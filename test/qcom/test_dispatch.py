@@ -1,13 +1,57 @@
-import ctypes
+import contextlib, ctypes
 from dataclasses import replace
 import pytest
 
-from test.mockgpu.qcom.emu import Dispatch, IR3Program, PrivateMemory, RegisterLayout, execute_dispatch
+from test.mockgpu.qcom.emu import Shader, Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout
 from test.mockgpu.qcom.ir3 import IR3Instruction as Instruction, IR3Register as Register, IR3Source as Source, MemoryOperands
 
 
 def move(dst, value): return Instruction(1, 'mov.u32u32', (dst,), (Source(value),))
 def alu(name, dst, *values): return Instruction(2, name, (dst,), tuple(Source(value) for value in values))
+
+
+@pytest.mark.parametrize('fail', (False, True))
+def test_dispatch_owns_pin_and_reuses_initialized_workgroup(monkeypatch, fail):
+  class AddressSpace:
+    pinned = False
+
+    @contextlib.contextmanager
+    def pin(self):
+      self.pinned = True
+      try: yield ()
+      finally: self.pinned = False
+
+  memory = AddressSpace()
+  dispatch = Dispatch(Shader(code=b'', layout=RegisterLayout(64), local_id_register=0, workgroup_id_register=1), (2, 2, 2), (5, 13, 1))
+  visited, backing = [], []
+
+  def execute(group, program):
+    assert memory.pinned
+    assert not any(group.local_memory.as_memoryview(allow_zero_copy=True))
+    current = (id(group), tuple(id(wave) for wave in group.waves), id(group.local_memory))
+    if backing: assert current == backing[0]
+    else: backing.append(current)
+    visited.append(group.workgroup_id)
+    for wave_id, wave in enumerate(group.waves):
+      assert wave.pc == 0 and not wave.done and not wave.parked
+      assert wave.active_bits == (1 << wave.fiber_count) - 1
+      for fiber in range(wave.fiber_count):
+        local = wave_id * 64 + fiber
+        assert tuple(wave.read_register(Register('r', 0, c), fiber) for c in range(3)) == (local % 5, local // 5, 0)
+        assert tuple(wave.read_register(Register('r', 1, c), fiber) for c in range(3)) == group.workgroup_id
+      wave.pc, wave.done, wave.active_bits = 99, True, 0
+      wave.parked[99] = 1
+      wave.write_register(Register('r', 0, 0), 0, 999)
+    group.local_memory.as_memoryview(allow_zero_copy=True)[0] = 123
+    if fail: raise ValueError('execution failed')
+
+  monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute)
+  if fail:
+    with pytest.raises(ValueError, match='execution failed'): dispatch.execute(memory)
+  else:
+    dispatch.execute(memory)
+    assert visited == [(x, y, z) for z in range(2) for y in range(2) for x in range(2)]
+  assert not memory.pinned
 
 
 def run_dispatch(body, size=8, merged=False, local_memory_size=1024, wave_size=64):
@@ -17,13 +61,19 @@ def run_dispatch(body, size=8, merged=False, local_memory_size=1024, wave_size=6
   instructions = [move(pointer, Register('c', 0, 0)), move(Register('r', 2, 1), Register('c', 0, 1)),
                   alu('shl.b', offset, Register('r', 0, 0), 2), alu('add.u', pointer, pointer, offset), *body,
                   Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)), Instruction(0, 'end', (), ())]
-  dispatch = Dispatch(b'', (1, 1, 1), (size, 1, 1), RegisterLayout(wave_size, merged),
-                      constants=(address & 0xffffffff, address >> 32), local_id_register=0, local_memory_size=local_memory_size)
+  dispatch = Dispatch(
+    Shader(
+      code=b'',
+      layout=RegisterLayout(wave_size, merged),
+      constants=(address & 0xffffffff, address >> 32),
+      local_id_register=0,
+      local_memory_size=local_memory_size,
+    ), (1, 1, 1), (size, 1, 1))
   dispatch.__dict__['program'] = IR3Program(instructions)
 
   def check_range(start, count):
     if not address <= start or start + count > address + ctypes.sizeof(output): raise ValueError('outside output')
-  execute_dispatch(dispatch, check_range)
+  dispatch.execute(check_range)
   return tuple(output), output, dispatch
 
 
@@ -125,7 +175,7 @@ def test_dispatch_barrier_between_waves():
 def test_dispatch_rechecks_current_mappings():
   _, output, dispatch = run_dispatch([move(Register('r', 4, 0), 42)])
   def reject(start, count): raise ValueError('mapping removed')
-  with pytest.raises(ValueError, match='invalid address') as error: execute_dispatch(dispatch, reject)
+  with pytest.raises(ValueError, match='invalid global memory access') as error: dispatch.execute(reject)
   assert str(error.value.__cause__) == 'mapping removed'
   assert tuple(output) == (42,) * 8
 
@@ -159,10 +209,9 @@ def test_dispatch_reuses_program_with_new_constants():
   outputs = [ctypes.c_uint32() for _ in range(3)]
   for output, expected in zip(outputs, (0, 0xffffffff, 0x7f800000), strict=True):
     address = ctypes.addressof(output)
-    dispatch = Dispatch(b'', (1, 1, 1), (1, 1, 1), RegisterLayout(64),
-                        constants=(address & 0xffffffff, address >> 32, expected))
+    dispatch = Dispatch(Shader(code=b'', layout=RegisterLayout(64), constants=(address & 0xffffffff, address >> 32, expected)), (1, 1, 1), (1, 1, 1))
     dispatch.__dict__['program'] = program
-    execute_dispatch(dispatch)
+    dispatch.execute()
     assert output.value == expected
 
 
@@ -195,10 +244,15 @@ def test_dispatch_workgroup_ids():
           alu('shl.b', offset, value, 2), move(pointer, Register('c', 0, 0)),
           move(Register('r', 1, 1), Register('c', 0, 1)), alu('add.u', pointer, pointer, offset),
           Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)), Instruction(0, 'end', (), ())]
-  dispatch = Dispatch(b'', count, (1, 1, 1), RegisterLayout(64),
-                      constants=(address & 0xffffffff, address >> 32), workgroup_id_register=0)
+  dispatch = Dispatch(
+    Shader(
+      code=b'',
+      layout=RegisterLayout(64),
+      constants=(address & 0xffffffff, address >> 32),
+      workgroup_id_register=0,
+    ), count, (1, 1, 1))
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert tuple(output) == tuple(range(len(output)))
 
 
@@ -218,10 +272,17 @@ def test_dispatch_private_wave_slots(per_wave, size):
           alu('shl.b', offset, value, 2), move(pointer, Register('c', 0, 0)),
           move(Register('r', 2, 1), Register('c', 0, 1)), alu('add.u', pointer, pointer, offset),
           Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)), Instruction(0, 'end', (), ())]
-  dispatch = Dispatch(b'', (groups, 1, 1), (size, 1, 1), RegisterLayout(64, mergedregs=True),
-                      constants=(address & 0xffffffff, address >> 32), local_id_register=0, workgroup_id_register=1, private_memory=private)
+  dispatch = Dispatch(
+    Shader(
+      code=b'',
+      layout=RegisterLayout(64, mergedregs=True),
+      constants=(address & 0xffffffff, address >> 32),
+      local_id_register=0,
+      workgroup_id_register=1,
+      private_memory=private,
+    ), (groups, 1, 1), (size, 1, 1))
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert tuple(output) == tuple(range(len(output)))
   assert bytes(backing[-8:]) == b'canaries'
 
@@ -240,9 +301,13 @@ def test_dispatch_private_memory_keeps_its_global_alias(per_wave):
           Instruction(6, 'ldg.u32', (value,), (), memory=MemoryOperands(pointer, None, 0, 1, 4)),
           move(pointer, Register('c', 0, 2)), move(Register('r', 0, 1), Register('c', 0, 3)),
           Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)), Instruction(0, 'end', (), ())]
-  dispatch = Dispatch(b'', (1, 1, 1), (1, 1, 1), RegisterLayout(64),
-                      constants=(private.base & 0xffffffff, private.base >> 32, output_address & 0xffffffff, output_address >> 32),
-                      private_memory=private)
+  dispatch = Dispatch(
+    Shader(
+      code=b'',
+      layout=RegisterLayout(64),
+      constants=(private.base & 0xffffffff, private.base >> 32, output_address & 0xffffffff, output_address >> 32),
+      private_memory=private,
+    ), (1, 1, 1), (1, 1, 1))
   dispatch.__dict__['program'] = IR3Program(body)
-  execute_dispatch(dispatch)
+  dispatch.execute()
   assert backing[0] == output[0] == 43

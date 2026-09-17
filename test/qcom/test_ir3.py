@@ -304,18 +304,21 @@ def test_decode_cat1_immediate_preserves_high_bits():
   assert instruction.name == 'mov.u32u32'
   assert instruction.srcs == (IR3Source(0xdeadbeef),)
 
-def test_memory_operands_are_named_and_validated_at_construction():
+def test_memory_operands_are_named_and_checked_at_execution():
+  from test.mockgpu.qcom.emu import RegisterLayout, WaveState
+  from test.mockgpu.qcom.instructions import execute_instruction
+  wave = WaveState(1, RegisterLayout(64))
   address, value, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('r', 2, 0)
   valid = MemoryOperands(address=address, value=None, offset=-4, components=2, element_bytes=4)
   instruction = IR3Instruction(6, 'ldg.u32', (destination,), (), memory=valid)
   assert instruction.memory is valid
 
   with pytest.raises(ValueError, match='memory field'):
-    IR3Instruction(6, 'ldg.u32', (destination,), (IR3Source(address), IR3Source(0), IR3Source(1)))
+    execute_instruction(wave, IR3Instruction(6, 'ldg.u32', (destination,), (IR3Source(address), IR3Source(0), IR3Source(1))))
   with pytest.raises(ValueError, match='requires memory operands'):
-    IR3Instruction(6, 'ldg.u32', (destination,), ())
+    execute_instruction(wave, IR3Instruction(6, 'ldg.u32', (destination,), ()))
   with pytest.raises(ValueError, match='outside Cat6'):
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(address), IR3Source(0)), memory=valid)
+    execute_instruction(wave, IR3Instruction(2, 'add.u', (destination,), (IR3Source(address), IR3Source(0)), memory=valid))
 
   invalid_operands = (
     MemoryOperands(IR3Register('hr', 0, 0), None, 0, 1, 4),
@@ -324,10 +327,10 @@ def test_memory_operands_are_named_and_validated_at_construction():
     MemoryOperands(address, None, 0, 1, 1),
   )
   for operands in invalid_operands:
-    with pytest.raises(ValueError): IR3Instruction(6, 'ldg.u32', (destination,), (), memory=operands)
+    with pytest.raises(ValueError): execute_instruction(wave, IR3Instruction(6, 'ldg.u32', (destination,), (), memory=operands))
 
   with pytest.raises(ValueError, match='hr value'):
-    IR3Instruction(6, 'stg.u8', (), (), memory=MemoryOperands(address, value, 0, 1, 1))
+    execute_instruction(wave, IR3Instruction(6, 'stg.u8', (), (), memory=MemoryOperands(address, value, 0, 1, 1)))
 
 def test_decode_u32_immediate_move():
   expected = IR3Instruction(1, 'mov.u32u32', (IR3Register('r', 1, 0),), (IR3Source(0x3f800000),))
