@@ -2,11 +2,22 @@ import unittest
 from tinygrad import Device, Tensor, dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.uop.ops import AxisType
+from tinygrad.codegen.opt.postrange import Scheduler
 
 # TODO: write a clean version of this
 from test.backend.test_linearizer import helper_linearizer_opt
 
 class TestKernelOpts(unittest.TestCase):
+  def test_opt_without_axis(self):
+    ast = Tensor.empty(32, 32).sum(1).schedule_linear().src[-1].src[0]
+    for opt in [Opt(OptOps.SPLIT, None, (2, AxisType.UPCAST)), Opt(OptOps.PADTO, None, 32), Opt(OptOps.SWAP, None, 1)]:
+      with self.assertRaises(KernelOptError): Scheduler(ast, Device[Device.DEFAULT].renderer).apply_opt(opt)
+
+  def test_swap_invalid_arg(self):
+    ast = (Tensor.empty(32, 32) + 1).schedule_linear().src[-1].src[0]
+    for opt in [Opt(OptOps.SWAP, 0, None), Opt(OptOps.SWAP, 0, 99), Opt(OptOps.SWAP, 0, -1), Opt(OptOps.SWAP, 0, True)]:
+      with self.assertRaisesRegex(KernelOptError, "invalid swap axis"): Scheduler(ast, Device[Device.DEFAULT].renderer).apply_opt(opt)
+
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.has_local, "test requires locals")
   @unittest.skipUnless(Device[Device.DEFAULT].renderer.has_shared, "test requires shared")
   @unittest.skipIf(Device.DEFAULT == "AMD", "TODO: segfaults on MOCKKFD with AMD:LLVM")
@@ -250,30 +261,27 @@ class TestKernelOpts(unittest.TestCase):
     helper_linearizer_opt(a.max(1).sum(0), [[Opt(OptOps.PADTO, 0, 4), Opt(OptOps.PADTO, 1, 4)]], wanna_output=[[3+6]])
 
   def test_padto_unindexed_reduce(self):
-    # TODO: broken now. a repeat/cat along the reduced axis leaves a reduce range no buffer index uses, and the padded iterations are reduced too
+    # a repeat/cat along the reduced axis leaves a reduce range no buffer index uses
     a = Tensor.arange(7*5, dtype=dtypes.float).reshape(7, 5).clone().realize()
-    with self.assertRaises(AssertionError):  # sums 32 not 16
-      helper_linearizer_opt(a.repeat((3, 16)).sum(1), [[Opt(OptOps.PADTO, 2, 32)]])
-    with self.assertRaises(AssertionError):  # sums 6 not 4
-      helper_linearizer_opt(a.repeat((1, 16)).sum(1), [[Opt(OptOps.SPLIT, 1, (4, AxisType.UNROLL)), Opt(OptOps.PADTO, 1, 3)]])
-    with self.assertRaises(AssertionError):  # sums 4 not 2
-      helper_linearizer_opt(a.cat(a, dim=1).sum(1), [[Opt(OptOps.PADTO, 1, 4)]])
+    helper_linearizer_opt(a.repeat((3, 16)).sum(1), [[Opt(OptOps.PADTO, 2, 32)]])
+    helper_linearizer_opt(a.repeat((1, 16)).sum(1), [[Opt(OptOps.SPLIT, 1, (4, AxisType.UNROLL)), Opt(OptOps.PADTO, 1, 3)]])
+    helper_linearizer_opt(a.cat(a, dim=1).sum(1), [[Opt(OptOps.PADTO, 1, 4)]])
     a = Tensor.full((7, 5), 2.0).clone().realize()
-    with self.assertRaises(AssertionError):  # 2**30 not 2**20
-      helper_linearizer_opt(a.repeat((1, 4)).prod(1), [[Opt(OptOps.PADTO, 1, 3)]])
+    helper_linearizer_opt(a.repeat((1, 4)).prod(1), [[Opt(OptOps.PADTO, 1, 3)]])
+
+  def test_padto_reduce_identity(self):
+    a = Tensor.arange(7*5, dtype=dtypes.float).reshape(7, 5).clone().realize()
+    helper_linearizer_opt(a.sum(1), [[Opt(OptOps.PADTO, 1, 8), Opt(OptOps.PADTO, 1, 16)]])
+    helper_linearizer_opt((a > 0).all(1), [[Opt(OptOps.PADTO, 1, 8)]])
 
   def test_padto_masked_reduce(self):
-    # TODO: broken now. a where with a defined false arm gives the padded iterations a value, and it is reduced too
+    # a where with a defined false arm gives the padded iterations a value
     a = Tensor.arange(7*17, dtype=dtypes.float).reshape(7, 17).clone().realize()
     m = (Tensor.arange(7).reshape(7, 1) % 2 == 0).expand(7, 17)
-    with self.assertRaises(AssertionError):  # sums 7 extra 1.0s
-      helper_linearizer_opt(m.where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 8)]])
-    with self.assertRaises(AssertionError):  # sums 15 extra 1.0s
-      helper_linearizer_opt(m.where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 32)]])
-    with self.assertRaises(AssertionError):  # sums 7 extra 1.0s
-      helper_linearizer_opt((Tensor.arange(17).reshape(1, 17) < 5).expand(7, 17).where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 8)]])
-    with self.assertRaises(AssertionError):  # 2**16 not 2**11
-      helper_linearizer_opt(m[:, :11].where(Tensor.ones(7, 11), 2.0).prod(1), [[Opt(OptOps.PADTO, 1, 8)]])
+    helper_linearizer_opt(m.where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 8)]])
+    helper_linearizer_opt(m.where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 32)]])
+    helper_linearizer_opt((Tensor.arange(17).reshape(1, 17) < 5).expand(7, 17).where(a, 1.0).sum(1), [[Opt(OptOps.PADTO, 1, 8)]])
+    helper_linearizer_opt(m[:, :11].where(Tensor.ones(7, 11), 2.0).prod(1), [[Opt(OptOps.PADTO, 1, 8)]])
 
   def test_padto_unrolled_prod(self):
     a = (Tensor.arange(4*17, dtype=dtypes.float).reshape(4, 17) / 100 + 1).clone().realize()
@@ -366,6 +374,11 @@ class TestKernelOpts(unittest.TestCase):
       [Opt(op=OptOps.SPLIT, axis=0, arg=(8, AxisType.LOCAL))],
       [Opt(op=OptOps.SPLIT, axis=0, arg=(8, AxisType.LOCAL)), Opt(op=OptOps.SPLIT, axis=0, arg=(0, AxisType.UPCAST))],
     ])
+
+  def test_group_non_reduce_axis(self):
+    # GROUP_REDUCE splits only a reduce axis
+    with self.assertRaises(KernelOptError):
+      helper_linearizer_opt(Tensor.rand(64, 64).sum(1), [[Opt(OptOps.SPLIT, 0, (16, AxisType.GROUP_REDUCE, True))]])
 
   def test_double_sum_group(self):
     a = Tensor.rand(4, 4, 4)
