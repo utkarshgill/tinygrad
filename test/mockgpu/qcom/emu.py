@@ -4,12 +4,12 @@ import numpy as np
 from array import array
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal
+from typing import Callable, Literal
 
 from tinygrad import dtypes
 from tinygrad.device import Buffer
 from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, decode_ir3
-from test.mockgpu.qcom.instructions import _execute_instruction as execute_instruction
+from test.mockgpu.qcom.instructions import control_condition, prepare_control, prepare_instruction, InstructionBinder, ControlOperation
 from test.mockgpu.qcom.ir3_constants import SPECIAL_REGISTERS
 
 DEFAULT_LOCAL_MEMORY_BYTES = 32 * 1024
@@ -21,12 +21,6 @@ _REGISTER_COMPONENTS = {'r': 64 * 4, 'hr': 64 * 4, 'p': 4, 'c': 256 * 4}
 # freedreno_devices.py's GPUId(630) sets fibers_per_sp to 128 * 16.
 _PRIVATE_FIBERS = 128
 _PRIVATE_WAVES = 16
-
-@functools.lru_cache(maxsize=128)
-def hardware_wave_ranges(fiber_count: int, group_size: int, wave_size: int):
-  starts = np.asarray([group + first for group in range(0, fiber_count, group_size)
-                       for first in range(0, min(group_size, fiber_count - group), wave_size)], dtype=np.intp)
-  return starts, np.diff(np.append(starts, fiber_count))
 
 @dataclass(frozen=True)
 class PrivateMemory:
@@ -204,8 +198,66 @@ class Dispatch:
               groups.clear()
       if groups: execution.execute_batch(tuple(groups), program)
 
+class WaveControl:
+  """Control flow for exactly one hardware wave, independent of register storage layout."""
+  def __init__(self, fiber_count: int, wave_size: int, first: int = 0):
+    self.first, self.fiber_count, self._full_mask = first, fiber_count, (1 << wave_size) - 1
+    self.parked: dict[int, int] = {}
+    self.reset()
+
+  def reset(self):
+    self.pc, self.done = 0, False
+    self.active_bits = (1 << self.fiber_count) - 1
+    self.parked.clear()
+    self.end_predicate()
+
+  def end_predicate(self): self.predicate_bits = self._full_mask
+
+  def _park(self, pc: int, bits: int):
+    if bits: self.parked[pc] = self.parked.get(pc, 0) | bits
+
+  def finish(self) -> int:
+    if self.parked: raise ValueError('IR3 shader ended with unresolved divergent fibers')
+    self.done = True
+    return self.pc + 1
+
+  def at_barrier(self) -> bool:
+    return not self.parked and self.active_bits & self.predicate_bits == (1 << self.fiber_count) - 1
+
+  def enter(self, instruction: IR3Instruction):
+    if instruction.jp: self.active_bits |= self.parked.pop(self.pc, 0)
+
+  def target(self, offset: int, instruction_count: int) -> int:
+    target = self.pc + offset
+    if not 0 <= target < instruction_count: raise ValueError(f'IR3 branch target {target} is outside the shader')
+    return target
+
+  def branch(self, target: int, condition_bits: int) -> int:
+    taken, fallthrough = self.active_bits & condition_bits, self.active_bits & ~condition_bits
+    if taken and fallthrough:
+      # IR3 executes the earlier destination and parks fibers at the later one.
+      if target <= self.pc:
+        self._park(self.pc + 1, fallthrough)
+        self.active_bits = taken
+        return target
+      self._park(target, taken)
+      self.active_bits = fallthrough
+    elif taken:
+      return self.jump(target)
+    return self.pc + 1
+
+  def jump(self, target: int) -> int:
+    for join_pc in sorted(self.parked):
+      if self.pc < join_pc < target:
+        self._park(target, self.active_bits)
+        self.active_bits = self.parked.pop(join_pc)
+        return join_pc
+    return target
+
 class ExecutionState:
-  """Register storage and control state shared by hardware waves and workgroup batches."""
+  """Array-backed register storage and operand bindings, not cross-wave control flow."""
+  active_bits: int
+  predicate_bits: int
   def __init__(self, fiber_count: int, layout: RegisterLayout, constant_buf: Buffer | None = None, check_range=None,
                private_memory: PrivateMemory | None = None, *, lane_capacity: int, memory_ranges=None):
     if not 0 < fiber_count <= lane_capacity:
@@ -225,9 +277,6 @@ class ExecutionState:
     self._memory_region: tuple[int, int] | None = None
     self._memory_arrays: dict[tuple[int, int], np.ndarray] = {}
     self._private_range_checked = False
-    self.parked: dict[int, int] = {}  # Join PC -> waiting fiber bits.
-    self.automatic_joins: dict[int, int] = {}  # Independent hardware waves do not require an encoded JP to meet.
-    self.reset()
 
     # Borrow dispatch constants; allocate lane storage for this execution state.
     self.buffers: dict[str, Buffer] = {}
@@ -245,9 +294,7 @@ class ExecutionState:
     if constant_buf is not None: self._views['c'] = self._views['c'].toreadonly()
     self._arrays = {kind: np.frombuffer(view, dtype=np.dtype(view.format)) for kind, view in self._views.items()}
     self._lane_registers: dict[tuple, np.ndarray] = {}
-    self._validated_registers: dict[int, IR3Instruction] = {}
-    self._source_readers: dict = {}
-    self._alu_runners: dict = {}
+    self._instruction_bindings: dict[int, tuple[IR3Instruction, Callable]] = {}
 
   @property
   def wave_size(self): return self.layout.wave_size
@@ -256,39 +303,9 @@ class ExecutionState:
   def private_offsets(self) -> np.ndarray:
     raise NotImplementedError('execution geometry must define private-memory lanes')
 
-  def local_addresses(self, offsets: np.ndarray, size: int, fibers: list[int], local_memory: Buffer) -> np.ndarray:
+  def local_addresses(self, offsets: np.ndarray, size: int, fibers: np.ndarray, local_memory: Buffer) -> np.ndarray:
     if np.any(offsets < 0) or np.any(offsets + size > local_memory.nbytes): raise ValueError('access is outside local memory')
     return (offsets + local_memory._buf).astype(np.uint64)
-
-  def reset(self):
-    self.pc, self.done = 0, False
-    self.finished_bits = 0
-    self.active_bits = (1 << self.fiber_count) - 1
-    self.parked.clear()
-    self.automatic_joins.clear()
-    self.end_predicate()
-
-  def _park(self, pc: int, bits: int, independent: int = 0):
-    if bits: self.parked[pc] = self.parked.get(pc, 0) | bits
-    if independent: self.automatic_joins[pc] = self.automatic_joins.get(pc, 0) | independent
-
-  def independent_bits(self, waiting: int, running: int) -> int:
-    return 0
-
-  def finish(self) -> int:
-    if any(bits != self.automatic_joins.get(pc, 0) for pc, bits in self.parked.items()):
-      raise ValueError('IR3 shader ended with unresolved divergent fibers')
-    self.finished_bits |= self.active_bits
-    if self.parked:
-      pc = min(self.parked)
-      self.active_bits = self.parked.pop(pc)
-      self.automatic_joins.pop(pc, None)
-      return pc
-    self.done = True
-    return self.pc + 1
-
-  def at_barrier(self) -> bool:
-    return not self.parked and (self.active_bits & self.predicate_bits) | self.finished_bits == (1 << self.fiber_count) - 1
 
   @property
   def mergedregs(self): return self.layout.mergedregs
@@ -309,10 +326,8 @@ class ExecutionState:
       view[index] = (view[index] & ~(0xffff << shift)) | ((value & 0xffff) << shift)
     else: view[index] = int(bool(value)) if register.kind == 'p' else value & 0xffffffff
 
-  def read_lanes(self, register: IR3Register, fibers: list[int]):
-    view = self.lane_register(register)
-    indices = self._fiber_selector if fibers is getattr(self, '_enabled_fibers', None) else np.asarray(fibers, dtype=np.intp)
-    return view[indices]
+  def read_lanes(self, register: IR3Register, selection: slice | np.ndarray):
+    return self.lane_register(register)[selection]
 
   def lane_register(self, register: IR3Register):
     if (bound := self._lane_registers.get(register.key)) is None:
@@ -323,10 +338,9 @@ class ExecutionState:
       self._lane_registers[register.key] = bound
     return bound
 
-  def write_lanes(self, register: IR3Register, fibers: list[int], values):
+  def write_lanes(self, register: IR3Register, selection: slice | np.ndarray, values):
     view = self.lane_register(register)
-    indices = self._fiber_selector if fibers is getattr(self, '_enabled_fibers', None) else np.asarray(fibers, dtype=np.intp)
-    view[indices] = values != 0 if register.kind == 'p' else values
+    view[selection] = values != 0 if register.kind == 'p' else values
 
   def write_fibers(self, register: IR3Register, values: array):
     """Load one full-register component across all live fibers."""
@@ -351,67 +365,31 @@ class ExecutionState:
     packed = np.frombuffer(bits.to_bytes((self.fiber_count + 7) // 8, 'little'), dtype=np.uint8)
     return np.unpackbits(packed, count=self.fiber_count, bitorder='little').astype(bool).tolist()
 
-  def enabled_fibers(self):
+  def active_lanes(self) -> tuple[np.ndarray, slice | np.ndarray]:
+    """Return lane indices and their array selector together; reuse both until the mask or live lane count changes."""
     bits = self.active_bits & self.predicate_bits
-    if getattr(self, '_fiber_bits', None) != bits:
-      self._fiber_bits = bits
+    key = bits, self.fiber_count
+    if getattr(self, '_lane_key', None) != key:
+      self._lane_key = key
       packed = np.frombuffer(bits.to_bytes((self.fiber_count + 7) // 8, 'little'), dtype=np.uint8)
-      self._fiber_indices = np.flatnonzero(np.unpackbits(packed, count=self.fiber_count, bitorder='little'))
-      self._enabled_fibers = self._fiber_indices.tolist()
-      self._fiber_selector = slice(0, self.fiber_count) if len(self._enabled_fibers) == self.fiber_count else self._fiber_indices
-    return self._enabled_fibers
-
-  def end_predicate(self):
-    self.predicate_bits = (1 << self.lane_capacity) - 1
+      fibers = np.flatnonzero(np.unpackbits(packed, count=self.fiber_count, bitorder='little'))
+      fibers.flags.writeable = False
+      self._active_lanes = fibers, slice(0, self.fiber_count) if len(fibers) == self.fiber_count else fibers
+    return self._active_lanes
 
   def predicate_mask(self, register: IR3Register | int | float, negate: bool = False) -> int:
     if not isinstance(register, IR3Register) or register.kind != 'p': raise ValueError('branch requires a predicate register')
     values = self.lane_register(register)
     return int.from_bytes(np.packbits((values[:self.fiber_count] != 0) != negate, bitorder='little').tobytes(), 'little')
 
-  def enter(self, instruction: IR3Instruction):
-    if independent := self.automatic_joins.pop(self.pc, 0):
-      self.active_bits |= independent
-      remaining = self.parked.pop(self.pc, 0) & ~independent
-      if remaining: self.parked[self.pc] = remaining
-    if instruction.jp: self.active_bits |= self.parked.pop(self.pc, 0)
-
-  def target(self, offset: int, instruction_count: int) -> int:
-    target = self.pc + offset
-    if not 0 <= target < instruction_count: raise ValueError(f'IR3 branch target {target} is outside the shader')
-    return target
-
-  def branch(self, target: int, condition_bits: int) -> int:
-    taken, fallthrough = self.active_bits & condition_bits, self.active_bits & ~condition_bits
-    if taken and fallthrough:
-      # IR3 executes the earlier destination and parks fibers at the later one.
-      if target <= self.pc:
-        self._park(self.pc + 1, fallthrough, self.independent_bits(fallthrough, taken))
-        self.active_bits = taken
-        return target
-      self._park(target, taken, self.independent_bits(taken, fallthrough))
-      self.active_bits = fallthrough
-    elif taken:
-      return self.jump(target)
-    return self.pc + 1
-
-  def jump(self, target: int) -> int:
-    # Any forward edge crossing an outstanding join must resume that join first.
-    for join_pc in sorted(self.parked):
-      if self.pc < join_pc < target:
-        self._park(target, self.active_bits, self.independent_bits(self.active_bits, self.parked[join_pc]))
-        self.active_bits = self.parked.pop(join_pc)
-        self.automatic_joins.pop(join_pc, None)
-        return join_pc
-    return target
-
-class WaveState(ExecutionState):
+class WaveState(ExecutionState, WaveControl):
   """One hardware wave, including a possibly partial final wave in a workgroup."""
   def __init__(self, fiber_count: int, layout: RegisterLayout, constant_buf: Buffer | None = None, check_range=None,
                private_memory: PrivateMemory | None = None, wave_id: int = 0, *, memory_ranges=None):
     if private_memory is not None: private_memory.validate_wave(wave_id)
     self.wave_id = wave_id
     super().__init__(fiber_count, layout, constant_buf, check_range, private_memory, lane_capacity=layout.wave_size, memory_ranges=memory_ranges)
+    WaveControl.__init__(self, fiber_count, layout.wave_size)
 
   @functools.cached_property
   def private_offsets(self) -> np.ndarray:
@@ -425,11 +403,18 @@ class BatchState(ExecutionState):
     self.batch = batch
     super().__init__(batch.lane_capacity, layout, constant_buf, check_range, private_memory,
                      lane_capacity=batch.lane_capacity, memory_ranges=memory_ranges)
+    self.reset_batch(batch.group_capacity)
 
   def reset_batch(self, group_count: int):
     if not 1 <= group_count <= self.batch.group_capacity: raise ValueError('workgroup count exceeds batch capacity')
     self.fiber_count = group_count * self.batch.group_size
-    self.reset()
+    self.waves = tuple(WaveControl(min(self.wave_size, self.batch.group_size - first), self.wave_size, group + first)
+                       for group in range(0, self.fiber_count, self.batch.group_size)
+                       for first in range(0, self.batch.group_size, self.wave_size))
+    self.active_bits = self.predicate_bits = (1 << self.fiber_count) - 1
+
+  @property
+  def done(self): return all(wave.done for wave in self.waves)
 
   @functools.cached_property
   def private_offsets(self) -> np.ndarray:
@@ -441,26 +426,10 @@ class BatchState(ExecutionState):
     waves = lanes // self.batch.group_size * waves_per_group + local // self.wave_size
     return np.asarray(self.private_memory.lane_offset(fibers, waves))
 
-  def local_addresses(self, offsets: np.ndarray, size: int, fibers: list[int], local_memory: Buffer) -> np.ndarray:
+  def local_addresses(self, offsets: np.ndarray, size: int, fibers: np.ndarray, local_memory: Buffer) -> np.ndarray:
     if np.any(offsets < 0) or np.any(offsets + size > self.batch.local_memory_stride): raise ValueError('access is outside local memory')
-    offsets = offsets + np.asarray(fibers, dtype=np.intp) // self.batch.group_size * self.batch.local_memory_stride
+    offsets = offsets + fibers // self.batch.group_size * self.batch.local_memory_stride
     return (offsets + local_memory._buf).astype(np.uint64)
-
-  def independent_bits(self, waiting: int, running: int) -> int:
-    if not waiting: return 0
-    starts, lengths = hardware_wave_ranges(self.fiber_count, self.batch.group_size, self.wave_size)
-    packed = np.frombuffer(running.to_bytes((self.fiber_count + 7) // 8, 'little'), dtype=np.uint8)
-    lanes = np.unpackbits(packed, count=self.fiber_count, bitorder='little')
-    idle = np.bitwise_or.reduceat(lanes, starts) == 0
-    if not np.any(idle): return 0
-    independent = int.from_bytes(np.packbits(np.repeat(idle, lengths), bitorder='little').tobytes(), 'little')
-    return waiting & independent
-
-  def at_barrier(self) -> bool:
-    if not super().at_barrier(): return False
-    group_mask = (1 << self.batch.group_size) - 1
-    return all((self.finished_bits >> first) & group_mask in (0, group_mask)
-               for first in range(0, self.fiber_count, self.batch.group_size))
 
 def local_identifiers(local_size: tuple[int, int, int], first: int, count: int) -> tuple[array, array, array]:
   x, y, z = local_size
@@ -511,17 +480,7 @@ class DispatchedWorkgroup:
     self.execute_at(workgroup_ids[0], program)
 
   def execute(self, program: 'IR3Program'):
-    while not all(wave.done for wave in self.waves):
-      barriers = []
-      for wave in self.waves:
-        if wave.done: continue
-        barrier = program.execute(wave, self.local_memory, stop_at_barrier=len(self.waves) > 1)
-        if barrier is not None: barriers.append(barrier)
-      if barriers:
-        if any(wave.done for wave in self.waves) or len(barriers) != len(self.waves) or len(set(barriers)) != 1:
-          raise NotImplementedError('workgroup waves did not reach the same IR3 barrier')
-      elif not all(wave.done for wave in self.waves):
-        raise RuntimeError('IR3 wave stopped without reaching a barrier or end')
+    program.execute(self.waves, self.local_memory)
 
 @dataclass
 class WorkgroupBatch:
@@ -557,19 +516,79 @@ class WorkgroupBatch:
 class IR3Program:
   def __init__(self, instructions):
     self.instructions = tuple(instructions)
+    self._binders: dict[int, InstructionBinder] = {}
+    self._controls: dict[int, ControlOperation] = {}
 
   @staticmethod
   @functools.cache
   def from_binary(code: bytes):
     return IR3Program(decode_ir3(code))
 
+  def runner(self, wave, instruction: IR3Instruction):
+    key = id(instruction)
+    if key not in wave._instruction_bindings:
+      if key not in self._binders: self._binders[key] = prepare_instruction(instruction)
+      wave._instruction_bindings[key] = instruction, self._binders[key](wave)
+    return wave._instruction_bindings[key][1]
+
+  def control(self, instruction: IR3Instruction) -> ControlOperation:
+    key = id(instruction)
+    if key not in self._controls: self._controls[key] = prepare_control(instruction)
+    return self._controls[key]
+
   @np.errstate(all='ignore')
-  def execute(self, wave: ExecutionState, local_memory: Buffer | None = None, stop_at_barrier: bool = False) -> int | None:
-    while wave.pc < len(self.instructions):
-      instruction = self.instructions[wave.pc]
-      wave.enter(instruction)
-      barrier_pc = wave.pc if instruction.name == 'bar.g' else None
-      wave.pc = execute_instruction(wave, instruction, local_memory, instruction_count=len(self.instructions))
-      if wave.done: return None
-      if stop_at_barrier and barrier_pc is not None: return barrier_pc
-    raise ValueError('IR3 instruction stream has no end')
+  def execute(self, state: WaveState | BatchState | tuple[WaveState, ...], local_memory: Buffer | None = None,
+              stop_at_barrier: bool = False) -> int | None:
+    # Separate register allocations cannot share an array operation, even at the same PC.
+    stores: tuple[ExecutionState, ...]
+    waves: tuple[WaveControl, ...]
+    if isinstance(state, BatchState):
+      stores, waves = (state,), state.waves
+      owners = (0,) * len(waves)
+      waves_per_group = (state.batch.group_size + state.wave_size - 1) // state.wave_size
+    else:
+      stores = waves = state if isinstance(state, tuple) else (state,)
+      owners, waves_per_group = tuple(range(len(waves))), len(waves)
+    if stop_at_barrier and len(waves) != 1: raise ValueError('stop_at_barrier requires one wave')
+    barriers: dict[int, int] = {}
+    ready: dict[tuple[int, int], list[int]] = {}
+    for i, wave in enumerate(waves):
+      if not wave.done: ready.setdefault((wave.pc, owners[i]), []).append(i)
+    count = len(self.instructions)
+    while ready:
+      pc, owner = key = min(ready)
+      if not 0 <= pc < count: raise ValueError('IR3 instruction stream has no end')
+      selected, registers = ready.pop(key), stores[owner]
+      instruction = self.instructions[pc]
+      if instruction.jp:
+        for i in selected: waves[i].enter(instruction)
+      if instruction.category in (0, 7):
+        operation, condition = self.control(instruction), control_condition(instruction, registers)
+        for i in selected:
+          wave = waves[i]
+          wave.pc = operation(wave, count, (condition >> wave.first) & ((1 << wave.fiber_count) - 1))
+          if instruction.bitset == 'bar': barriers[i] = pc
+          elif not wave.done: ready.setdefault((wave.pc, owners[i]), []).append(i)
+        if stop_at_barrier and barriers: return pc
+        for first in {i // waves_per_group * waves_per_group for i in barriers}:
+          group = range(first, first + waves_per_group)
+          if any(waves[i].done for i in group): raise NotImplementedError('divergent workgroup barrier is not implemented')
+          if all(i in barriers for i in group):
+            if len({barriers[i] for i in group}) != 1: raise NotImplementedError('workgroup waves did not reach the same IR3 barrier')
+            for i in group:
+              del barriers[i]
+              ready.setdefault((waves[i].pc, owners[i]), []).append(i)
+      else:
+        if isinstance(registers, BatchState):
+          registers.active_bits = sum((waves[i].active_bits & waves[i].predicate_bits) << waves[i].first for i in selected)
+        # Advance a straight-line run locally; publish its position at a boundary or fault.
+        try:
+          while pc < count:
+            instruction = self.instructions[pc]
+            if instruction.category in (0, 7) or instruction.jp and pc != key[0]: break
+            pc = self.runner(registers, instruction)(local_memory, pc, count)
+        finally:
+          for i in selected: waves[i].pc = pc
+        ready.setdefault((pc, owner), []).extend(selected)
+    if barriers: raise NotImplementedError('divergent workgroup barrier is not implemented')
+    return None

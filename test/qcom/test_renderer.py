@@ -23,7 +23,7 @@ def test_half_cast_compiles_with_nearest_rounding(source_dtype):
   code = IR3Compiler.unpack_lib(program.lib)[3]
   conversions = [instruction for instruction in decode_ir3(code) if instruction.name in ('cov.f32f16', 'cov.u16f16')]
   assert len(conversions) == 1
-  assert conversions[0].rounding == mesa.ROUND_EVEN
+  assert conversions[0].fields['ROUND'] == mesa.ROUND_EVEN
 
 
 def test_half_rounding_through_mock_qcom():

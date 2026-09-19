@@ -1,10 +1,13 @@
+from tinygrad.runtime.autogen import mesa
 import contextlib, ctypes, threading
 import pytest
 from test.mockgpu.qcom.emu import Shader, Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout
-from test.mockgpu.qcom.ir3 import IR3Instruction as Instruction, IR3Register as Register, IR3Source as Source, MemoryOperands
+from test.mockgpu.qcom.ir3 import IR3Instruction as Instruction, IR3Register as Register, IR3Source as Source
 
-def move(dst, value): return Instruction(1, 'mov.u32u32', (dst,), (Source(value),))
-def alu(name, dst, *values): return Instruction(2, name, (dst,), tuple(Source(value) for value in values))
+def move(dst, value):
+  bitset = 'mov-immed' if isinstance(value, int) else 'mov-const' if value.kind in ('c', 'hc') else 'mov-gpr'
+  return Instruction(bitset, (dst,), (Source(value),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32})
+def alu(name, dst, *values): return Instruction(name, (dst,), tuple((Source(value) for value in values)))
 
 class Pinned:
   def __init__(self, ranges):
@@ -30,11 +33,12 @@ def test_private_slots_across_sequential_groups(per_wave, size):
   private = PrivateMemory(ctypes.addressof(backing), 16, len(backing) - 8, per_wave)
   local, group, pointer, value, offset, private_offset = (Register('r', index, 0) for index in range(6))
   body = [alu('mull.u', value, group, size), alu('add.u', value, value, local), move(private_offset, 0),
-          Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(private_offset, value, 0, 1, 4)),
-          Instruction(6, 'ldp.u32', (value,), (), memory=MemoryOperands(private_offset, None, 0, 1, 4)),
+          Instruction('stp', (), (Source(private_offset), Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+          Instruction('ldp', (value,), (Source(private_offset),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
           alu('shl.b', offset, value, 2), move(pointer, Register('c', 0, 0)), move(Register('r', 2, 1), Register('c', 0, 1)),
-          alu('add.u', pointer, pointer, offset), Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)),
-          Instruction(0, 'end', (), ())]
+          alu('add.u', pointer, pointer, offset), Instruction('stg', (), (Source(pointer), Source(value)), fields={'TYPE': mesa.TYPE_U32,
+            'OFF': 0, 'SIZE': 1}),
+          Instruction('end', (), ())]
   dispatch = Dispatch(
     Shader(
       code=b'',
@@ -60,13 +64,15 @@ def test_global_alias_can_read_other_private_wave_slot(per_wave, batch_lanes, mo
   address = ctypes.addressof(output)
   private = PrivateMemory(ctypes.addressof(backing), 16, len(backing), per_wave)
   group, pointer, offset, value, private_offset = (Register('r', index, 0) for index in range(5))
-  body = [move(private_offset, 0), Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(private_offset, group, 0, 1, 4)),
+  body = [move(private_offset, 0), Instruction('stp', (), (Source(private_offset), Source(group)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0,
+    'SIZE': 1}),
           alu('and.b', offset, group, 1), alu('mull.u', offset, offset, private.relative_offset(0, 0, 1)),
           move(pointer, Register('c', 0, 0)), move(Register('r', 1, 1), Register('c', 0, 1)), alu('add.u', pointer, pointer, offset),
-          Instruction(6, 'ldg.u32', (value,), (), memory=MemoryOperands(pointer, None, 0, 1, 4)),
+          Instruction('ldg', (value,), (Source(pointer),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
           alu('shl.b', offset, group, 2), move(pointer, Register('c', 0, 2)), move(Register('r', 1, 1), Register('c', 0, 3)),
-          alu('add.u', pointer, pointer, offset), Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)),
-          Instruction(0, 'end', (), ())]
+          alu('add.u', pointer, pointer, offset), Instruction('stg', (), (Source(pointer), Source(value)), fields={'TYPE': mesa.TYPE_U32,
+            'OFF': 0, 'SIZE': 1}),
+          Instruction('end', (), ())]
   dispatch = Dispatch(
     Shader(
       code=b'',
@@ -92,6 +98,6 @@ def test_dispatch_failure_releases_pin_and_stops(monkeypatch):
     if workgroup.workgroup_id[0] == 1: raise ValueError('workgroup failure')
   monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute)
   dispatch = Dispatch(Shader(code=b'', layout=RegisterLayout(64)), (256, 1, 1), (1, 1, 1))
-  dispatch.__dict__['program'] = IR3Program((Instruction(0, 'end', (), ()),))
+  dispatch.__dict__['program'] = IR3Program((Instruction('end', (), ()),))
   with pytest.raises(ValueError, match='workgroup failure'): dispatch.execute(pin)
   assert visited == [(0, 0, 0), (1, 0, 0)] and not pin.live

@@ -1,3 +1,4 @@
+from tinygrad.runtime.autogen import mesa
 import struct
 from array import array
 
@@ -7,7 +8,7 @@ from tinygrad import dtypes
 from tinygrad.device import Buffer
 from test.mockgpu.qcom.emu import IR3Program, PrivateMemory, RegisterLayout, WaveState
 from test.qcom.test_emu import execute_instruction
-from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, MemoryOperands
+from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source
 
 
 @pytest.fixture(autouse=True)
@@ -48,14 +49,10 @@ def test_checked_global_instructions(mergedregs, invalid_fiber):
     wave.write_register(IR3Register('r', 0, 1), fiber, ptr >> 32)
     wave.write_register(value, fiber, 55)
     wave.write_register(result, fiber, 66)
-  program = IR3Program((
-    IR3Instruction(6, 'ldg.u32', (value,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(0, 'nop', (), ()),
-    IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(1))),
-    IR3Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(address, value, 8, 1, 4)),
-    IR3Instruction(6, 'ldg.u32', (result,), (), memory=MemoryOperands(address, None, 8, 1, 4)),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('ldg', (value,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('nop', (), ()), IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(1))), IR3Instruction('stg', (),
+      (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 8, 'SIZE': 1}), IR3Instruction('ldg', (result,),
+        (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 8, 'SIZE': 1}), IR3Instruction('end', (), ())))
   if invalid_fiber is None:
     program.execute(wave)
     assert list(words) == [7, 8, 8, 9]
@@ -84,12 +81,10 @@ def test_checked_instruction_fault_preserves_prior_effects(mergedregs):
     wave.write_register(IR3Register('r', 0, 1), fiber, ptr >> 32)
     wave.write_register(value, fiber, 77)
     wave.write_register(later, fiber, 88)
-  program = IR3Program((
-    IR3Instruction(1, 'mov.u32u32', (value,), (IR3Source(9),)),
-    IR3Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(address, value, 4, 2, 4)),
-    IR3Instruction(1, 'mov.u32u32', (later,), (IR3Source(10),)),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('mov-immed', (value,), (IR3Source(9),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 4, 'SIZE': 2}),
+      IR3Instruction('mov-immed', (later,), (IR3Source(10),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+        IR3Instruction('end', (), ())))
   # Fiber zero always crosses the first allocation's end: the whole store must fail.
   with pytest.raises(ValueError, match='PC 1'): program.execute(wave)
   assert wave.pc == 1
@@ -109,8 +104,8 @@ def test_checked_address_boundaries_and_inactive_fibers(mergedregs, order):
   if order == 2: ranges.append((pointer, pointer + 4))
   address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   for offset in (-4, 0, 4):
-    program = IR3Program((IR3Instruction(6, 'ldg.u32', (value,), (), memory=MemoryOperands(address, None, offset, 1, 4)),
-                          IR3Instruction(0, 'end', (), ())))
+    program = IR3Program((IR3Instruction('ldg', (value,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': offset, 'SIZE': 1}),
+      IR3Instruction('end', (), ())))
     for ptr in (0, 2**64 - 1, pointer - 1, pointer, pointer + 4, pointer + 8, pointer + 12, pointer + 16):
       for active in (True, False):
         wave = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
@@ -148,8 +143,8 @@ def test_checked_load_across_allocations(mergedregs, first_active, invalid):
     wave.write_register(address, fiber, pointer & 0xffffffff)
     wave.write_register(IR3Register('r', 0, 1), fiber, pointer >> 32)
     wave.write_register(value, fiber, 99)
-  program = IR3Program((IR3Instruction(6, 'ldg.u32', (value,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('ldg', (value,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('end', (), ())))
   if invalid:
     with pytest.raises(ValueError, match='fiber 3'): program.execute(wave)
     assert [wave.read_register(value, fiber) for fiber in range(4)] == [99] * 4
@@ -184,8 +179,7 @@ def test_arithmetic_preserves_masked_lanes_padding_and_aliases(wave_size, merged
   for state in (wave, expected):
     for view in state._views.values(): view.cast('B')[:] = bytes([0xa5]) * view.nbytes
     for fiber in range(state.fiber_count): state.write_register(value, fiber, mask - fiber * 3)
-  program = IR3Program((IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(17))),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(17))), IR3Instruction('end', (), ())))
   for remainder in (0, 1):
     wave.pc, wave.done = 0, False
     wave.active_bits = sum(1 << fiber for fiber in range(wave.fiber_count) if fiber % 3 == remainder)
@@ -206,14 +200,14 @@ def test_conditional_branch_resumes_crossed_join(wave_size):
     wave.write_register(split, fiber, int(fiber == first))
     wave.write_register(skip, fiber, 1)
   instructions = (
-    IR3Instruction(0, 'br', (), (IR3Source(split), IR3Source(4))),
-    IR3Instruction(1, 'mov.u32u32', (value,), (IR3Source(10),)),
-    IR3Instruction(0, 'br', (), (IR3Source(skip), IR3Source(4))),
-    IR3Instruction(0, 'nop', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (value,), (IR3Source(20),), jp=True),
-    IR3Instruction(0, 'jump', (), (IR3Source(1),)),
-    IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(1)), jp=True),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('br', (), (IR3Source(split), IR3Source(4))),
+    IR3Instruction('mov-immed', (value,), (IR3Source(10),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('br', (), (IR3Source(skip), IR3Source(4))),
+    IR3Instruction('nop', (), ()),
+    IR3Instruction('mov-immed', (value,), (IR3Source(20),), fields={'JP': True, 'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('jump', (), (IR3Source(1),)),
+    IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(1)), fields={'JP': True}),
+    IR3Instruction('end', (), ()),
   )
   IR3Program(instructions).execute(wave)
   assert [wave.read_register(value, fiber) for fiber in range(wave_size)] == [21] + [99] * (wave_size - 2) + [11]
@@ -227,12 +221,12 @@ def test_divergent_backward_branch_rejoins_after_loop(wave_size):
   predicate = IR3Register('p', 0, 0)
   wave.write_fibers(limit, array('I', [1, 3, 5]))
   instructions = (
-    IR3Instruction(1, 'mov.u32u32', (counter,), (IR3Source(0),)),
-    IR3Instruction(2, 'add.u', (counter,), (IR3Source(counter), IR3Source(1)), jp=True),
-    IR3Instruction(2, 'cmps.u', (predicate,), (IR3Source(counter), IR3Source(limit)), condition='lt'),
-    IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(-2))),
-    IR3Instruction(2, 'add.u', (result,), (IR3Source(counter), IR3Source(100)), jp=True),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('mov-immed', (counter,), (IR3Source(0),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('add.u', (counter,), (IR3Source(counter), IR3Source(1)), fields={'JP': True}),
+    IR3Instruction('cmps.u', (predicate,), (IR3Source(counter), IR3Source(limit)), fields={'COND': 0}),
+    IR3Instruction('br', (), (IR3Source(predicate), IR3Source(-2))),
+    IR3Instruction('add.u', (result,), (IR3Source(counter), IR3Source(100)), fields={'JP': True}),
+    IR3Instruction('end', (), ()),
   )
   IR3Program(instructions).execute(wave)
   assert [wave.read_register(result, fiber) for fiber in range(3)] == [101, 103, 105]
@@ -244,18 +238,11 @@ def test_backward_jump_refreshes_crossed_join_boundaries():
   value = IR3Register('r', 0, 0)
   wave.write_fibers(value, array('I', [0, 0, 0]))
   wave.pc, wave.active_bits, wave.parked = 6, 1, {2: 2, 8: 4}
-  program = IR3Program((
-    IR3Instruction(0, 'nop', (), ()),
-    IR3Instruction(0, 'jump', (), (IR3Source(3),)),
-    IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(10)), jp=True),
-    IR3Instruction(0, 'jump', (), (IR3Source(5),)),
-    IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(20)), jp=True),
-    IR3Instruction(0, 'jump', (), (IR3Source(3),)),
-    IR3Instruction(0, 'jump', (), (IR3Source(-5),)),
-    IR3Instruction(0, 'nop', (), ()),
-    IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(100)), jp=True),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('nop', (), ()), IR3Instruction('jump', (), (IR3Source(3),)), IR3Instruction('add.u', (value,),
+    (IR3Source(value), IR3Source(10)), fields={'JP': True}), IR3Instruction('jump', (), (IR3Source(5),)), IR3Instruction('add.u', (value,),
+      (IR3Source(value), IR3Source(20)), fields={'JP': True}), IR3Instruction('jump', (), (IR3Source(3),)), IR3Instruction('jump', (),
+        (IR3Source(-5),)), IR3Instruction('nop', (), ()), IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(100)),
+          fields={'JP': True}), IR3Instruction('end', (), ())))
   program.execute(wave)
   assert [wave.read_register(value, lane) for lane in range(3)] == [120, 110, 100]
   assert wave.active_bits == 7 and not wave.parked
@@ -263,9 +250,9 @@ def test_backward_jump_refreshes_crossed_join_boundaries():
 
 def test_distant_join_resumes_parked_lanes():
   wave = WaveState(2, RegisterLayout(64))
-  instructions = [IR3Instruction(0, 'nop', (), ())] * 1024
-  instructions[512] = IR3Instruction(0, 'nop', (), (), jp=True)
-  program = IR3Program((*instructions, IR3Instruction(0, 'end', (), ())))
+  instructions = [IR3Instruction('nop', (), ())] * 1024
+  instructions[512] = IR3Instruction('nop', (), (), fields={'JP': True})
+  program = IR3Program((*instructions, IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.pc, wave.done, wave.active_bits = 0, False, 1
   wave._park(512, 2)
@@ -293,17 +280,18 @@ def test_jump_updates_control_state(monkeypatch):
     wave.active_bits = active
     for resume, mask in parked.items(): wave._park(resume, mask)
 
-    instructions = [IR3Instruction(1, 'mov.u32u32', (IR3Register('r', 0, 0),), (IR3Source(0),)) for _ in range(8)]
-    instructions[pc] = IR3Instruction(0, 'jump', (), (IR3Source(target - pc),))
-    from test.mockgpu.qcom.instructions import execute_instruction as run_instruction
+    instructions = [IR3Instruction('nop', (), ()) for _ in range(8)]
+    instructions[pc] = IR3Instruction('jump', (), (IR3Source(target - pc),))
+    program = IR3Program(instructions)
+    prepare = program.control
     calls = 0
-    def stop_before_next_instruction(*args, **kwargs):
+    def stop_before_next_instruction(instruction):
       nonlocal calls
       calls += 1
       if calls > 1: raise NextInstruction
-      return run_instruction(*args, **kwargs)
-    monkeypatch.setattr('test.mockgpu.qcom.emu.execute_instruction', stop_before_next_instruction)
-    with pytest.raises(NextInstruction): IR3Program(instructions).execute(wave)
+      return prepare(instruction)
+    monkeypatch.setattr(program, 'control', stop_before_next_instruction)
+    with pytest.raises(NextInstruction): program.execute(wave)
 
     assert wave.pc == expected_pc
     assert wave.active_bits == expected_active
@@ -339,7 +327,7 @@ def test_branch_changes_masks_only_on_divergence(fiber_count):
 @pytest.mark.parametrize('offset', [-1, 2])
 def test_invalid_jump_keeps_pc_and_masks(offset):
   wave = WaveState(2, RegisterLayout(64))
-  instructions = [IR3Instruction(0, 'jump', (), (IR3Source(offset),)), IR3Instruction(0, 'end', (), ())]
+  instructions = [IR3Instruction('jump', (), (IR3Source(offset),)), IR3Instruction('end', (), ())]
   before = wave.pc, wave.active_bits, wave.parked
   with pytest.raises(ValueError, match='outside the shader'): IR3Program(instructions).execute(wave)
   assert (wave.pc, wave.active_bits, wave.parked) == before
@@ -347,10 +335,8 @@ def test_invalid_jump_keeps_pc_and_masks(offset):
 
 def test_cached_block_still_checks_current_memory_address():
   address, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  program = IR3Program((
-    IR3Instruction(6, 'ldl.u32', (destination,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('ldl', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('end', (), ())))
   memory = Buffer('CPU', 4, dtypes.uint8).ensure_allocated()
   memory.as_memoryview(allow_zero_copy=True)[:] = bytes((7, 0, 0, 0))
   for offset in (0, 4):
@@ -368,7 +354,7 @@ def test_cached_block_still_checks_current_memory_address():
 
 def test_failed_instruction_keeps_its_pc():
   wave = WaveState(1, RegisterLayout(64))
-  program = IR3Program([IR3Instruction(0, 'nop', (), ()), IR3Instruction(0, 'unsupported', (), ())])
+  program = IR3Program([IR3Instruction('nop', (), ()), IR3Instruction('unsupported', (), ())])
   with pytest.raises(NotImplementedError): program.execute(wave)
   assert wave.pc == 1
 
@@ -387,24 +373,24 @@ def test_mask_tracks_control_and_predicate_changes(fiber_count, wave_size):
   check()
   predicate = IR3Register('p', 0, 0)
   for fiber in range(fiber_count): wave.write_register(predicate, fiber, 1)
-  execute_instruction(wave, IR3Instruction(0, 'predt', (), ()))
+  execute_instruction(wave, IR3Instruction('predt', (), ()))
   check()
   wave.write_register(predicate, fiber_count - 1, 0)
-  execute_instruction(wave, IR3Instruction(0, 'predt', (), ()))
+  execute_instruction(wave, IR3Instruction('predt', (), ()))
   check()
-  execute_instruction(wave, IR3Instruction(0, 'predf', (), ()))
+  execute_instruction(wave, IR3Instruction('predf', (), ()))
   check()
   wave.end_predicate()
   check()
   wave._park(1, (1 << fiber_count) - 1)
   wave.pc = 1
-  wave.enter(IR3Instruction(0, 'nop', (), (), jp=True))
+  wave.enter(IR3Instruction('nop', (), (), fields={'JP': True}))
   check()
 
 
 def test_barrier_reports_current_pc_and_resumes_at_next_instruction():
   wave = WaveState(1, RegisterLayout(64))
-  program = IR3Program([IR3Instruction(7, 'bar.g', (), ()), IR3Instruction(0, 'end', (), ())])
+  program = IR3Program([IR3Instruction('bar', (), (), fields={'G': True}), IR3Instruction('end', (), ())])
   assert program.execute(wave, stop_at_barrier=True) == 0
   assert wave.pc == 1 and not wave.done
   assert program.execute(wave, stop_at_barrier=True) is None
@@ -455,9 +441,9 @@ def run_pair(instructions: list[IR3Instruction], setup, observed: tuple[IR3Regis
 def test_program_batches_dependent_writes(mergedregs):
   dst, left, right, increment = (IR3Register('r', number, 0) for number in range(4))
   instructions = [
-    IR3Instruction(2, 'add.u', (dst,), (IR3Source(left), IR3Source(right)), src_half=False, dst_half=False),
-    IR3Instruction(2, 'add.u', (dst,), (IR3Source(dst), IR3Source(increment)), src_half=False, dst_half=False),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('add.u', (dst,), (IR3Source(left), IR3Source(right)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('add.u', (dst,), (IR3Source(dst), IR3Source(increment)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('end', (), ()),
   ]
 
   def setup(wave):
@@ -474,10 +460,10 @@ def test_program_batches_dependent_writes(mergedregs):
 def test_block_preserves_writes_to_unrelated_banks(mergedregs):
   full, half, predicate = IR3Register('r', 0, 0), IR3Register('hr', 2, 0), IR3Register('p', 0, 0)
   instructions = [
-    IR3Instruction(1, 'mov.u32u32', (full,), (IR3Source(5),)),
-    IR3Instruction(1, 'mov.u16u16', (half,), (IR3Source(7),)),
-    IR3Instruction(2, 'or.b', (predicate,), (IR3Source(0), IR3Source(1))),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('mov-immed', (full,), (IR3Source(5),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('mov-immed', (half,), (IR3Source(7),), fields={'SRC_TYPE': mesa.TYPE_U16, 'DST_TYPE': mesa.TYPE_U16}),
+    IR3Instruction('or.b', (predicate,), (IR3Source(0), IR3Source(1))),
+    IR3Instruction('end', (), ()),
   ]
   wave = run_pair(instructions, lambda wave: None, (full, half, predicate), mergedregs)
   assert register_values(wave, (full, half, predicate)) == ((5, 5, 5), (7, 7, 7), (1, 1, 1))
@@ -486,9 +472,8 @@ def test_block_preserves_writes_to_unrelated_banks(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_program_batches_repeat_aliasing(mergedregs):
   dst, repeated = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instructions = [IR3Instruction(
-    2, 'add.u', (dst,), (IR3Source(repeated, repeat=True), IR3Source(dst)),
-    repeat=2, src_half=False, dst_half=False), IR3Instruction(0, 'end', (), ())]
+  instructions = [IR3Instruction('add.u', (dst,), (IR3Source(repeated, repeat=True), IR3Source(dst)), fields={'REPEAT': 2, 'FULL': True,
+    'DST_HALF': False}), IR3Instruction('end', (), ())]
 
   def setup(wave):
     for fiber in range(wave.fiber_count):
@@ -506,8 +491,8 @@ def test_program_batches_half_rounding_before_widening(mergedregs):
   destination = IR3Register('r', 0, 0)
   first, second = IR3Register('hr', 1, 0), IR3Register('hr', 2, 0)
   instructions = [
-    IR3Instruction(2, 'add.f', (destination,), (IR3Source(first), IR3Source(second)), src_half=True, dst_half=False),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('add.f', (destination,), (IR3Source(first), IR3Source(second)), fields={'FULL': False, 'DST_HALF': False}),
+    IR3Instruction('end', (), ()),
   ]
   values = ((1.0, 2**-12), (1.5, 0.25), (-2.0, 0.5))
 
@@ -523,10 +508,9 @@ def test_program_batches_half_rounding_before_widening(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_program_batches_unfused_mad_with_intermediate_rounding(mergedregs):
   destination, left, right = (IR3Register('r', number, 0) for number in range(3))
-  mad = IR3Instruction(
-    3, 'mad.f32', (destination,), (IR3Source(left), IR3Source(right), IR3Source(destination)),
-    src_half=False, dst_half=False)
-  instructions = [mad, mad, IR3Instruction(0, 'end', (), ())]
+  mad = IR3Instruction('mad.f32', (destination,), (IR3Source(left), IR3Source(right), IR3Source(destination)), fields={'FULL': True,
+    'DST_HALF': False})
+  instructions = [mad, mad, IR3Instruction('end', (), ())]
 
   def setup(wave):
     for fiber in range(wave.fiber_count):
@@ -542,9 +526,9 @@ def test_program_batches_unfused_mad_with_intermediate_rounding(mergedregs):
 def test_program_batches_parallel_swz_swap(mergedregs):
   first, second, destination = (IR3Register('r', number, 0) for number in range(3))
   instructions = [
-    IR3Instruction(1, 'swz.u32u32', (first, second), (IR3Source(second), IR3Source(first))),
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(first), IR3Source(second)), src_half=False, dst_half=False),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('swz', (first, second), (IR3Source(second), IR3Source(first)), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('add.u', (destination,), (IR3Source(first), IR3Source(second)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('end', (), ()),
   ]
 
   def setup(wave):
@@ -562,9 +546,9 @@ def test_program_batches_parallel_swz_swap(mergedregs):
 def test_program_batches_masked_lanes(mergedregs):
   destination, left, right = (IR3Register('r', number, 0) for number in range(3))
   instructions = [
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(left), IR3Source(right)), src_half=False, dst_half=False),
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(destination), IR3Source(1)), src_half=False, dst_half=False),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('add.u', (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('add.u', (destination,), (IR3Source(destination), IR3Source(1)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('end', (), ()),
   ]
 
   def setup(wave):
@@ -583,8 +567,8 @@ def test_program_reuses_cached_instructions_across_waves(mergedregs):
   destination, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   constant = IR3Register('c', 0, 0)
   instructions = [
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(source), IR3Source(constant)), src_half=False, dst_half=False),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('add.u', (destination,), (IR3Source(source), IR3Source(constant)), fields={'FULL': True, 'DST_HALF': False}),
+    IR3Instruction('end', (), ()),
   ]
   layout = RegisterLayout(64, mergedregs=mergedregs)
   program = IR3Program(instructions)
@@ -622,11 +606,8 @@ def test_program_reuses_cached_instructions_across_waves(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_program_binds_current_local_memory_and_mask(mergedregs):
   address, loaded, result = (IR3Register('r', number, 0) for number in range(3))
-  program = IR3Program((
-    IR3Instruction(6, 'ldl.u32', (loaded,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(2, 'add.u', (result,), (IR3Source(loaded), IR3Source(1))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('ldl', (loaded,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('add.u', (result,), (IR3Source(loaded), IR3Source(1))), IR3Instruction('end', (), ())))
   waves = []
   for values, addresses, active in (((7, 9), (0, 4), (True, False)), ((41, 99), (4, 0), (False, True))):
     memory = Buffer('CPU', 8, dtypes.uint8).ensure_allocated()
@@ -646,10 +627,8 @@ def test_program_binds_current_local_memory_and_mask(mergedregs):
 @pytest.mark.parametrize('first_float', [False, True])
 def test_instruction_cache_distinguishes_integer_and_float_immediates(batched, first_float):
   destination = IR3Register('r', 0, 0)
-  integer = IR3Instruction(
-    2, 'add.f', (destination,), (IR3Source(1), IR3Source(0.0)), src_half=False, dst_half=False)
-  floating = IR3Instruction(
-    2, 'add.f', (destination,), (IR3Source(1.0), IR3Source(0.0)), src_half=False, dst_half=False)
+  integer = IR3Instruction('add.f', (destination,), (IR3Source(1), IR3Source(0.0)), fields={'FULL': True, 'DST_HALF': False})
+  floating = IR3Instruction('add.f', (destination,), (IR3Source(1.0), IR3Source(0.0)), fields={'FULL': True, 'DST_HALF': False})
   order = (floating, integer) if first_float else (integer, floating)
   expected = (0x3f800000, 0x00000001) if first_float else (0x00000001, 0x3f800000)
 
@@ -657,7 +636,7 @@ def test_instruction_cache_distinguishes_integer_and_float_immediates(batched, f
   for instruction in order:
     wave = WaveState(1, RegisterLayout(64))
     if batched:
-      IR3Program((instruction, IR3Instruction(0, 'end', (), ()))).execute(wave)
+      IR3Program((instruction, IR3Instruction('end', (), ()))).execute(wave)
     else:
       execute_instruction(wave, instruction)
     results.append(wave.read_register(destination, 0))
@@ -668,10 +647,8 @@ def test_instruction_cache_distinguishes_integer_and_float_immediates(batched, f
 @pytest.mark.parametrize('first_negative', [False, True])
 def test_instruction_cache_distinguishes_signed_zero_immediates(batched, first_negative):
   destination = IR3Register('r', 0, 0)
-  positive = IR3Instruction(
-    2, 'max.f', (destination,), (IR3Source(0.0), IR3Source(-0.0)), src_half=False, dst_half=False)
-  negative = IR3Instruction(
-    2, 'max.f', (destination,), (IR3Source(-0.0), IR3Source(-0.0)), src_half=False, dst_half=False)
+  positive = IR3Instruction('max.f', (destination,), (IR3Source(0.0), IR3Source(-0.0)), fields={'FULL': True, 'DST_HALF': False})
+  negative = IR3Instruction('max.f', (destination,), (IR3Source(-0.0), IR3Source(-0.0)), fields={'FULL': True, 'DST_HALF': False})
   order = (negative, positive) if first_negative else (positive, negative)
   expected = (0x80000000, 0x00000000) if first_negative else (0x00000000, 0x80000000)
 
@@ -679,7 +656,7 @@ def test_instruction_cache_distinguishes_signed_zero_immediates(batched, first_n
   for instruction in order:
     wave = WaveState(1, RegisterLayout(64))
     if batched:
-      IR3Program((instruction, IR3Instruction(0, 'end', (), ()))).execute(wave)
+      IR3Program((instruction, IR3Instruction('end', (), ()))).execute(wave)
     else:
       execute_instruction(wave, instruction)
     results.append(wave.read_register(destination, 0))
@@ -707,10 +684,9 @@ def test_memory_and_following_alu_preserve_effects(space, store, mergedregs):
     wave.write_register(value, fiber, 31)
     wave.write_register(result, fiber, 99)
   wave.active_bits = 0b1
-  instruction = IR3Instruction(6, f'{"st" if store else "ld"}{space}.u32', () if store else (value,), (),
-                               memory=MemoryOperands(address, value if store else None, 0, 1, 4))
-  program = IR3Program((instruction, IR3Instruction(2, 'add.u', (result,), (IR3Source(value), IR3Source(1))),
-                        IR3Instruction(0, 'end', (), ())))
+  instruction = IR3Instruction(f"{('st' if store else 'ld')}{space}", () if store else (value,), (IR3Source(address),
+    IR3Source(value)) if store else (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
+  program = IR3Program((instruction, IR3Instruction('add.u', (result,), (IR3Source(value), IR3Source(1))), IR3Instruction('end', (), ())))
   program.execute(wave, memory if space == 'l' else None)
   assert words[0] == (31 if store else 7)
   assert [wave.read_register(result, fiber) for fiber in range(2)] == [32 if store else 8, 99]
@@ -724,8 +700,8 @@ def test_local_fault_prevents_all_lane_effects(store, offset, invalid_active):
   words = memory.as_memoryview(allow_zero_copy=True).cast('I')
   words[0] = 17
   address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(6, 'stl.u32' if store else 'ldl.u32', () if store else (value,), (),
-                               memory=MemoryOperands(address, value if store else None, offset, 1, 4))
+  instruction = IR3Instruction('stl' if store else 'ldl', () if store else (value,), (IR3Source(address),
+    IR3Source(value)) if store else (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': offset, 'SIZE': 1})
   wave = WaveState(2, RegisterLayout(64))
   wave.write_register(address, 0, -offset if offset < 0 else 0)
   wave.write_register(address, 1, 0 if offset < 0 else 4)
@@ -736,7 +712,7 @@ def test_local_fault_prevents_all_lane_effects(store, offset, invalid_active):
     words[:] = array('I', [17, 17])
   for fiber in range(2): wave.write_register(value, fiber, 99)
   wave.active_bits = 3 if invalid_active else 1
-  program = IR3Program((instruction, IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((instruction, IR3Instruction('end', (), ())))
   if invalid_active:
     with pytest.raises(ValueError, match='outside local memory'): program.execute(wave, memory)
     assert list(words) == [17] * len(words)
@@ -753,9 +729,9 @@ def test_memory_block_checks_changed_address_before_next_access():
   memory = Buffer('CPU', 4, dtypes.uint8).ensure_allocated()
   memory.as_memoryview(allow_zero_copy=True).cast('I')[0] = 17
   address, value, result = (IR3Register('r', number, 0) for number in range(3))
-  load = IR3Instruction(6, 'ldl.u32', (value,), (), memory=MemoryOperands(address, None, 0, 1, 4))
-  program = IR3Program((load, IR3Instruction(2, 'add.u', (address,), (IR3Source(address), IR3Source(4))), load,
-                        IR3Instruction(1, 'mov.u32u32', (result,), (IR3Source(42),)), IR3Instruction(0, 'end', (), ())))
+  load = IR3Instruction('ldl', (value,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
+  program = IR3Program((load, IR3Instruction('add.u', (address,), (IR3Source(address), IR3Source(4))), load, IR3Instruction('mov-immed', (result,
+    ), (IR3Source(42),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('end', (), ())))
   wave = WaveState(1, RegisterLayout(64))
   wave.write_register(address, 0, 0)
   wave.write_register(result, 0, 99)
@@ -769,11 +745,11 @@ def test_repeated_memory_still_checks_between_expansions():
   memory = Buffer('CPU', 4, dtypes.uint8).ensure_allocated()
   memory.as_memoryview(allow_zero_copy=True).cast('I')[0] = 4
   address = IR3Register('r', 0, 0)
-  load = IR3Instruction(6, 'ldl.u32', (address,), (), repeat=1, memory=MemoryOperands(address, None, 0, 1, 4))
+  load = IR3Instruction('ldl', (address,), (IR3Source(address),), fields={'REPEAT': 1, 'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
   wave = WaveState(1, RegisterLayout(64))
   wave.write_register(address, 0, 0)
   with pytest.raises(ValueError, match='outside local memory'):
-    IR3Program((load, IR3Instruction(0, 'end', (), ()))).execute(wave, memory)
+    IR3Program((load, IR3Instruction('end', (), ()))).execute(wave, memory)
   assert wave.read_register(address, 0) == 4
 
 
@@ -782,11 +758,8 @@ def test_memory_block_preserves_unfused_mad(mergedregs):
   memory = Buffer('CPU', 4, dtypes.uint8).ensure_allocated()
   memory.as_memoryview(allow_zero_copy=True).cast('I')[0] = 0x3f800001
   address, left, right, result = (IR3Register('r', number, 0) for number in range(4))
-  program = IR3Program((
-    IR3Instruction(6, 'ldl.u32', (left,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(3, 'mad.f32', (result,), (IR3Source(left), IR3Source(right), IR3Source(result))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('ldl', (left,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('mad.f32', (result,), (IR3Source(left), IR3Source(right), IR3Source(result))), IR3Instruction('end', (), ())))
   wave = WaveState(1, RegisterLayout(64, mergedregs=mergedregs))
   wave.write_register(address, 0, 0)
   wave.write_register(right, 0, 0x3f7fffff)
@@ -798,11 +771,11 @@ def test_memory_block_preserves_unfused_mad(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_program_reads_current_registers(mergedregs):
   source, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(2, 'add.u', (destination,), (IR3Source(source), IR3Source(1)))
+  instruction = IR3Instruction('add.u', (destination,), (IR3Source(source), IR3Source(1)))
   wave = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
   wave.write_register(source, 0, 10)
   wave.write_register(source, 1, 20)
-  program = IR3Program((instruction, IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((instruction, IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.write_register(source, 0, 30)
   wave.write_register(source, 1, 40)
@@ -819,13 +792,10 @@ def test_loop_executes_without_compilation(mergedregs, wave_size):
   wave = WaveState(wave_size, RegisterLayout(wave_size, mergedregs=mergedregs))
   wave.active_bits = 1 | (1 << (wave_size - 1))
   for fiber in range(wave_size): wave.write_register(counter, fiber, 77)
-  program = IR3Program((
-    IR3Instruction(1, 'mov.u32u32', (counter,), (IR3Source(0),)),
-    IR3Instruction(2, 'add.u', (counter,), (IR3Source(counter), IR3Source(1)), jp=True),
-    IR3Instruction(2, 'cmps.u', (predicate,), (IR3Source(counter), IR3Source(1000)), condition='lt'),
-    IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(-2))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('mov-immed', (counter,), (IR3Source(0),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('add.u', (counter,), (IR3Source(counter), IR3Source(1)), fields={'JP': True}), IR3Instruction('cmps.u', (predicate,),
+      (IR3Source(counter), IR3Source(1000)), fields={'COND': 0}), IR3Instruction('br', (), (IR3Source(predicate), IR3Source(-2))),
+        IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.pc, wave.done = 0, False
   program.execute(wave)
@@ -834,11 +804,11 @@ def test_loop_executes_without_compilation(mergedregs, wave_size):
 
 def test_program_reads_current_local_memory():
   address, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(6, 'ldl.u32', (destination,), (), memory=MemoryOperands(address, None, 0, 1, 4))
+  instruction = IR3Instruction('ldl', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
   memories = [Buffer('CPU', 4, dtypes.uint8).ensure_allocated() for _ in range(2)]
   wave = WaveState(1, RegisterLayout(64))
   wave.write_register(address, 0, 0)
-  program = IR3Program((instruction, IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((instruction, IR3Instruction('end', (), ())))
   for memory, value in zip(memories, (17, 29), strict=True):
     memory.as_memoryview(allow_zero_copy=True).cast('I')[0] = value
     wave.pc, wave.done = 0, False
@@ -850,8 +820,7 @@ def test_failed_branch_keeps_its_pc():
   wave = WaveState(1, RegisterLayout(64))
   predicate = IR3Register('p', 0, 0)
   wave.write_register(predicate, 0, 1)
-  program = IR3Program((IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(99))),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('br', (), (IR3Source(predicate), IR3Source(99))), IR3Instruction('end', (), ())))
   for _ in range(2):
     with pytest.raises(ValueError, match='target'): program.execute(wave)
     assert wave.pc == 0
@@ -871,9 +840,8 @@ def test_private_memory_checks_owner_when_lanes_become_active(store):
   address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   wave.write_register(address, 0, 0)
   wave.write_register(value, 0, 99)
-  program = IR3Program((IR3Instruction(6, 'stp.u32' if store else 'ldp.u32', () if store else (value,), (),
-                                     memory=MemoryOperands(address, value if store else None, 0, 1, 4)),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('stp' if store else 'ldp', () if store else (value,), (IR3Source(address),
+    IR3Source(value)) if store else (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}), IR3Instruction('end', (), ())))
   wave.active_bits = 0
   program.execute(wave)
   assert not checks
@@ -902,15 +870,10 @@ def test_predication_executes_without_compilation(wave_size, mergedregs):
   wave = WaveState(wave_size - 1, RegisterLayout(wave_size, mergedregs))
   predicate, destination = IR3Register('p', 0, 0), IR3Register('r', 1, 0)
   wave.active_bits = sum(1 << fiber for fiber in range(wave.fiber_count) if fiber % 3 != 0)
-  program = IR3Program((
-    IR3Instruction(0, 'predt', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(7),)),
-    IR3Instruction(0, 'predf', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(8),)),
-    IR3Instruction(0, 'prede', (), ()),
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(destination), IR3Source(1))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('predt', (), ()), IR3Instruction('mov-immed', (destination,), (IR3Source(7),),
+    fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('predf', (), ()), IR3Instruction('mov-immed', (destination,),
+      (IR3Source(8),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('prede', (), ()), IR3Instruction('add.u',
+        (destination,), (IR3Source(destination), IR3Source(1))), IR3Instruction('end', (), ())))
   for fiber in range(wave.fiber_count):
     wave.write_register(predicate, fiber, fiber % 2)
     wave.write_register(destination, fiber, 99)
@@ -926,9 +889,9 @@ def test_predication_executes_without_compilation(wave_size, mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_instruction_operands_need_no_compilation(mergedregs):
   wave = WaveState(1, RegisterLayout(64, mergedregs=mergedregs))
-  first = IR3Instruction(2, 'add.u', (IR3Register('r', 0, 0),), (IR3Source(IR3Register('r', 1, 0)), IR3Source(3)))
-  second = IR3Instruction(2, 'add.u', (IR3Register('r', 2, 0),), (IR3Source(IR3Register('r', 3, 0)), IR3Source(7)))
-  program = IR3Program((first, second, IR3Instruction(0, 'end', (), ())))
+  first = IR3Instruction('add.u', (IR3Register('r', 0, 0),), (IR3Source(IR3Register('r', 1, 0)), IR3Source(3)))
+  second = IR3Instruction('add.u', (IR3Register('r', 2, 0),), (IR3Source(IR3Register('r', 3, 0)), IR3Source(7)))
+  program = IR3Program((first, second, IR3Instruction('end', (), ())))
   wave.write_register(IR3Register('r', 1, 0), 0, 10)
   wave.write_register(IR3Register('r', 3, 0), 0, 20)
   program.execute(wave)
@@ -952,9 +915,8 @@ def test_branch_runners_preserve_negation_and_all_lanes(wave_size, negations):
     expected.append(1 if active[fiber] and not taken else 9)
   wave.active_bits = sum(1 << fiber for fiber, enabled in enumerate(active) if enabled)
   sources = tuple(IR3Source(register, negate=negate) for register, negate in zip(predicates, negations)) + (IR3Source(2),)
-  program = IR3Program((IR3Instruction(0, 'br' if len(negations) == 1 else 'brao', (), sources),
-                        IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(1),)),
-                        IR3Instruction(0, 'end', (), (), jp=True)))
+  program = IR3Program((IR3Instruction('br' if len(negations) == 1 else 'brao', (), sources), IR3Instruction('mov-immed', (destination,),
+    (IR3Source(1),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('end', (), (), fields={'JP': True})))
   program.execute(wave)
   assert [wave.read_register(destination, fiber) for fiber in range(wave_size)] == expected
   assert wave.active_bits == sum(1 << fiber for fiber, enabled in enumerate(active) if enabled)

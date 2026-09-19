@@ -1,5 +1,5 @@
-"""Handwritten types used by the generated IR3 descriptions."""
-from collections.abc import Callable
+"""Encoding descriptions used by the decoder; decoded instructions and values live in ir3.py."""
+from collections.abc import Callable, Mapping
 import dataclasses
 from typing import NamedTuple
 
@@ -24,7 +24,8 @@ def _compile_pattern(fields: tuple[FixedBitField, ...]) -> tuple[int, int]:
 Field = tuple[int | Callable[[dict[str, int | bool]], int | bool], int, str]
 
 @dataclasses.dataclass(frozen=True)
-class Operand:
+class OperandEncoding:
+  """One alternative for interpreting a source field: register, constant, or immediate."""
   condition: str | None
   kind: str
   value: tuple[int, int]
@@ -49,12 +50,13 @@ class Operand:
     object.__setattr__(self, 'assertion_match', match)
 
 @dataclasses.dataclass(frozen=True)
-class Source:
+class SourceField:
+  """One encoded instruction field, with alternative operand encodings tried in order."""
   field: str
   bits: int
   repeat: str | None
   negate: str | None
-  operands: tuple[Operand, ...]
+  alternatives: tuple[OperandEncoding, ...]
   pattern: tuple[FixedBitField, ...] = ()
   mask: int = dataclasses.field(init=False, repr=False)
   match: int = dataclasses.field(init=False, repr=False)
@@ -65,18 +67,19 @@ class Source:
     object.__setattr__(self, 'match', match)
 
 @dataclasses.dataclass(frozen=True)
-class Instruction:
+class InstructionDescription:
+  """Shared decoding rules for an XML instruction bitset, not a decoded instruction word."""
   bits: int
   fields: dict[str, Field]
   pattern: tuple[FixedBitField, ...] = ()
   assertions: tuple[FixedBitField, ...] = ()
   category: int | None = None
   category_pattern: tuple[FixedBitField, ...] = ()
-  sources: tuple[Source, ...] = ()
+  sources: tuple[SourceField, ...] = ()
   move: tuple[tuple[tuple[str, int], ...], tuple[tuple[str, int], ...]] | None = None
   branch: tuple[tuple[tuple[int, str, str], ...], str] | None = None
   memory: tuple[str, bool, str, str] | None = None
-  names: tuple[tuple[Callable[[dict[str, int | bool]], bool] | None, str], ...] = ()
+  names: tuple[tuple[Callable[[Mapping[str, int | bool]], bool] | None, str], ...] = ()
   mask: int = dataclasses.field(init=False, repr=False)
   match: int = dataclasses.field(init=False, repr=False)
   assertion_mask: int = dataclasses.field(init=False, repr=False)

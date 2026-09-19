@@ -9,11 +9,11 @@ from test.mockgpu.qcom import generate, ir3
 
 
 @pytest.mark.parametrize('category,name,count', [
-  (1, 'mov.u32u32', 1), (1, 'cov.f32f16', 1), (1, 'swz.u32u32', 2), (1, 'gat.u32u32', 4), (1, 'sct.u32u32', 4),
+  (1, 'mov-gpr', 1), (1, 'mov-const', 1), (1, 'swz', 2), (1, 'gat', 4), (1, 'sct', 4),
   (2, 'not.b', 1), (2, 'add.f', 2), (3, 'mad.f32', 3), (4, 'rcp', 1),
 ])
 def test_instruction_source_counts(category, name, count):
-  assert ir3.IR3Instruction(category, name, (), ()).source_count == count
+  assert ir3.IR3Instruction(name, (), ()).source_count == count
 
 
 def test_layout_uses_generated_special_registers(monkeypatch):
@@ -62,7 +62,7 @@ def test_float_lookup_precision_does_not_depend_on_form_name(monkeypatch):
   install(isa, monkeypatch)
   description = ir3.raw.INSTRUCTIONS['add.f'].sources[0]
   # Both float alternatives now print as half, but retain their distinct bit patterns.
-  encoded = next(operand.match for operand in description.operands if operand.kind == '#flut') | 4
+  encoded = next(encoding.match for encoding in description.alternatives if encoding.kind == '#flut') | 4
   expected = struct.unpack('<e', struct.pack('<e', ir3._float_immediate(4, False)))[0]
   assert ir3._decode_operand(encoded, description, {}).value == expected
 

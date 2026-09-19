@@ -1,3 +1,4 @@
+from tinygrad.runtime.autogen import mesa
 from array import array
 from dataclasses import replace
 import contextlib, threading
@@ -7,7 +8,7 @@ import pytest
 from tinygrad import dtypes
 from tinygrad.device import Buffer
 from test.mockgpu.qcom.emu import Shader, Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout, WaveState
-from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, MemoryOperands
+from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source
 
 
 def test_wave_reset_restores_launch_state_without_clearing_registers():
@@ -26,8 +27,8 @@ def test_program_does_not_create_per_instruction_error_contexts():
   import numpy as np
   from unittest.mock import patch
   wave = WaveState(64, RegisterLayout(64))
-  add = IR3Instruction(2, 'add.u', (IR3Register('r', 0, 0),), (IR3Source(3), IR3Source(4)))
-  program = IR3Program((add,) * 100 + (IR3Instruction(0, 'end', (), ()),))
+  add = IR3Instruction('add.u', (IR3Register('r', 0, 0),), (IR3Source(3), IR3Source(4)))
+  program = IR3Program((add,) * 100 + (IR3Instruction('end', (), ()),))
   before = np.geterr()
   with patch.object(np, 'errstate', wraps=np.errstate) as error_context:
     program.execute(wave)
@@ -46,13 +47,13 @@ def test_alu_executes_a_wave_without_scalar_register_calls(monkeypatch):
   with monkeypatch.context() as patch:
     patch.setattr(wave, 'read_register', unexpected)
     patch.setattr(wave, 'write_register', unexpected)
-    execute_instruction(wave, IR3Instruction(2, 'add.u', (destination,), (IR3Source(source), IR3Source(7))))
+    execute_instruction(wave, IR3Instruction('add.u', (destination,), (IR3Source(source), IR3Source(7))))
   assert [wave.read_register(destination, fiber) for fiber in range(wave.fiber_count)] == list(range(7, 71))
 
 
 def test_repeat_expansion_is_reused_across_waves(monkeypatch):
   from test.mockgpu.qcom import instructions, ir3
-  instruction = IR3Instruction(2, 'add.u', (IR3Register('r', 0, 0),), (IR3Source(3), IR3Source(4)), repeat=3)
+  instruction = IR3Instruction('add.u', (IR3Register('r', 0, 0),), (IR3Source(3), IR3Source(4)), fields={'REPEAT': 3})
   expanded = instruction.repeated
   def unexpected(*args, **kwargs): raise AssertionError('repeat expansion in the execution loop')
   monkeypatch.setattr(ir3, 'replace', unexpected)
@@ -66,7 +67,7 @@ def test_bound_alu_reuses_metadata_but_reads_live_packed_registers(monkeypatch):
   from test.mockgpu.qcom import instructions
   wave = WaveState(2, RegisterLayout(64, mergedregs=True))
   left, right, destination = IR3Register('hr', 0, 0), IR3Register('hr', 0, 1), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(2, 'add.f', (destination,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('add.f', (destination,), (IR3Source(left), IR3Source(right)))
   for lane in range(2):
     wave.write_register(left, lane, 0x3c00)
     wave.write_register(right, lane, 0x4000)
@@ -80,35 +81,78 @@ def test_bound_alu_reuses_metadata_but_reads_live_packed_registers(monkeypatch):
   assert [wave.read_register(destination, lane) for lane in range(2)] == [0x40e00000] * 2
 
 
+@pytest.mark.parametrize('load', [False, True])
+def test_bound_memory_reuses_views_but_checks_live_addresses(monkeypatch, load):
+  import numpy as np
+  from test.mockgpu.qcom.instructions import execute_instruction
+  memory = Buffer('CPU', 32, dtypes.uint8).ensure_allocated()
+  data = memory.as_memoryview(allow_zero_copy=True)
+  data[:] = bytes(range(32))
+  wave = WaveState(2, RegisterLayout(64))
+  address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
+  instruction = IR3Instruction('ldl' if load else 'stl', (value,) if load else (), (IR3Source(address),) if load else (IR3Source(address),
+    IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 2})
+  for lane in range(2):
+    wave.write_register(address, lane, lane * 8)
+    for component in range(2): wave.write_register(value.offset(component), lane, 10 + lane + component)
+  execute_instruction(wave, instruction, memory)
+  # Reuse the binding with an unaligned address, new values and an inactive invalid lane.
+  wave.active_bits = 2
+  wave.write_register(address, 0, 0xffffffff)
+  wave.write_register(address, 1, 1)
+  for lane in range(2):
+    for component in range(2): wave.write_register(value.offset(component), lane, 20 + lane + component)
+  expected = bytearray(data)
+  if not load: expected[1:9] = (21).to_bytes(4, 'little') + (22).to_bytes(4, 'little')
+  def unexpected(*args, **kwargs): raise AssertionError('memory instruction rebuilt register views or component indices')
+  monkeypatch.setattr(wave, 'lane_register', unexpected)
+  monkeypatch.setattr(np, 'arange', unexpected)
+  execute_instruction(wave, instruction, memory)
+  for component in range(2):
+    assert wave.read_register(value.offset(component), 0) == 20 + component
+    result = int.from_bytes(expected[1 + component * 4:5 + component * 4], 'little') if load else 21 + component
+    assert wave.read_register(value.offset(component), 1) == result
+  assert bytes(data) == expected
+  wave.write_register(address, 1, 28)
+  registers = bytes(wave._views['r'])
+  with pytest.raises(ValueError, match='outside local memory'): execute_instruction(wave, instruction, memory)
+  assert bytes(data) == expected and bytes(wave._views['r']) == registers
+
+
 @pytest.mark.parametrize('sources', [(), (IR3Source(1), IR3Source(1)), (IR3Source(1.5),)])
 def test_malformed_jump_preserves_state(sources):
   wave = WaveState(1, RegisterLayout(64))
-  program = IR3Program((IR3Instruction(0, 'jump', (), sources), IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('jump', (), sources), IR3Instruction('end', (), ())))
   with pytest.raises(ValueError, match='branch requires predicates and an immediate offset'): program.execute(wave)
   assert wave.pc == 0 and not wave.done
 
 
-def test_program_uses_one_instruction_executor(monkeypatch):
+def test_program_prepares_instructions_once_across_waves(monkeypatch):
   from test.mockgpu.qcom import emu
-  execute, seen = emu.execute_instruction, []
-  def record(wave, instruction, *args, **kwargs):
+  prepare, prepare_control, seen = emu.prepare_instruction, emu.prepare_control, []
+  def record(instruction):
     seen.append(instruction.name)
-    return execute(wave, instruction, *args, **kwargs)
-  monkeypatch.setattr(emu, 'execute_instruction', record)
+    return prepare(instruction)
+  monkeypatch.setattr(emu, 'prepare_instruction', record)
+  def record_control(instruction):
+    seen.append(instruction.name)
+    return prepare_control(instruction)
+  monkeypatch.setattr(emu, 'prepare_control', record_control)
   destination = IR3Register('r', 0, 0)
   instructions = (
-    IR3Instruction(0, 'nop', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(7),)),
-    IR3Instruction(7, 'bar.g', (), ()),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('nop', (), ()),
+    IR3Instruction('mov-immed', (destination,), (IR3Source(7),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('bar', (), (), fields={'G': True}),
+    IR3Instruction('end', (), ()),
   )
-  wave = WaveState(1, RegisterLayout(64))
   program = IR3Program(instructions)
-  assert program.execute(wave, stop_at_barrier=True) == 2
-  assert program.execute(wave, stop_at_barrier=True) is None
+  for _ in range(2):
+    wave = WaveState(1, RegisterLayout(64))
+    assert program.execute(wave, stop_at_barrier=True) == 2
+    assert program.execute(wave, stop_at_barrier=True) is None
+    assert wave.done and wave.pc == len(instructions)
+    assert wave.read_register(destination, 0) == 7
   assert seen == [instruction.name for instruction in instructions]
-  assert wave.done and wave.pc == len(instructions)
-  assert wave.read_register(destination, 0) == 7
 
 
 @pytest.mark.parametrize('mergedregs', [False, True])
@@ -120,12 +164,9 @@ def test_repeat_failure_preserves_completed_memory_access(mergedregs):
   wave.write_register(address, 0, 0)
   wave.write_register(destination, 0, 99)
   wave.write_register(later, 0, 88)
-  program = IR3Program((
-    # r60.w is valid, but the next expanded destination is the reserved r61.x.
-    IR3Instruction(6, 'ldl.u32', (destination,), (), repeat=1, memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(1, 'mov.u32u32', (later,), (IR3Source(7),)),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('ldl', (destination,), (IR3Source(address),), fields={'REPEAT': 1, 'TYPE': mesa.TYPE_U32, 'OFF': 0,
+    'SIZE': 1}), IR3Instruction('mov-immed', (later,), (IR3Source(7),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+      IR3Instruction('end', (), ())))
   with pytest.raises(ValueError, match='invalid r register number 61'): program.execute(wave, memory)
   assert wave.pc == 0 and not wave.done
   assert wave.read_register(destination, 0) == 17
@@ -137,8 +178,7 @@ def test_failed_branch_preserves_state(invalid):
   wave = WaveState(2, RegisterLayout(64))
   predicate = IR3Register('r' if invalid == 'predicate' else 'p', 0, 0)
   for fiber in range(2): wave.write_register(predicate, fiber, fiber)
-  program = IR3Program((IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(99 if invalid == 'target' else 1))),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('br', (), (IR3Source(predicate), IR3Source(99 if invalid == 'target' else 1))), IR3Instruction('end', (), ())))
   before = wave.pc, wave.active_bits, dict(wave.parked), wave.predicate_bits
   registers = {name: bytes(view) for name, view in wave._views.items()}
   for _ in range(2):
@@ -151,7 +191,7 @@ def test_warm_branch_validates_target_before_calling(monkeypatch):
   wave = WaveState(2, RegisterLayout(64))
   predicate = IR3Register('p', 0, 0)
   for fiber in range(2): wave.write_register(predicate, fiber, 1)
-  program = IR3Program((IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(1))), IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('br', (), (IR3Source(predicate), IR3Source(1))), IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.pc, wave.done = 0, False
   def invalid_target(*args): raise ValueError('target rejected on warm execution')
@@ -164,10 +204,10 @@ def test_warm_program_restores_parked_lanes_at_join(monkeypatch):
   wave = WaveState(2, RegisterLayout(64))
   value = IR3Register('r', 0, 0)
   wave.write_fibers(value, array('I', [0, 0]))
-  instructions = [IR3Instruction(0, 'nop', (), ())] * 1024
-  instructions[0] = IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(10)))
-  instructions[512] = IR3Instruction(2, 'add.u', (value,), (IR3Source(value), IR3Source(100)), jp=True)
-  program = IR3Program((*instructions, IR3Instruction(0, 'end', (), ())))
+  instructions = [IR3Instruction('nop', (), ())] * 1024
+  instructions[0] = IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(10)))
+  instructions[512] = IR3Instruction('add.u', (value,), (IR3Source(value), IR3Source(100)), fields={'JP': True})
+  program = IR3Program((*instructions, IR3Instruction('end', (), ())))
   program.execute(wave)
   assert [wave.read_register(value, fiber) for fiber in range(2)] == [110, 110]
   wave.write_fibers(value, array('I', [0, 0]))
@@ -183,8 +223,7 @@ def test_program_reads_changed_registers_and_active_mask(mergedregs, monkeypatch
   source, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   wave = WaveState(2, RegisterLayout(64, mergedregs))
   wave.write_fibers(source, array('I', [10, 20]))
-  program = IR3Program((IR3Instruction(2, 'add.u', (destination,), (IR3Source(source), IR3Source(1))),
-                        IR3Instruction(0, 'end', (), ())))
+  program = IR3Program((IR3Instruction('add.u', (destination,), (IR3Source(source), IR3Source(1))), IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.write_fibers(source, array('I', [30, 40]))
   wave.active_bits, wave.pc, wave.done = 0b10, 0, False
@@ -199,13 +238,10 @@ def test_long_backward_loop_preserves_inactive_lanes(mergedregs, wave_size, monk
   wave = WaveState(wave_size, RegisterLayout(wave_size, mergedregs))
   wave.active_bits = 1 | (1 << (wave_size - 1))
   wave.write_fibers(counter, array('I', [77] * wave_size))
-  program = IR3Program((
-    IR3Instruction(1, 'mov.u32u32', (counter,), (IR3Source(0),)),
-    IR3Instruction(2, 'add.u', (counter,), (IR3Source(counter), IR3Source(1)), jp=True),
-    IR3Instruction(2, 'cmps.u', (predicate,), (IR3Source(counter), IR3Source(1000)), condition='lt'),
-    IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(-2))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('mov-immed', (counter,), (IR3Source(0),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('add.u', (counter,), (IR3Source(counter), IR3Source(1)), fields={'JP': True}), IR3Instruction('cmps.u', (predicate,),
+      (IR3Source(counter), IR3Source(1000)), fields={'COND': 0}), IR3Instruction('br', (), (IR3Source(predicate), IR3Source(-2))),
+        IR3Instruction('end', (), ())))
   program.execute(wave)
   wave.pc, wave.done = 0, False
   program.execute(wave)
@@ -218,15 +254,10 @@ def test_long_backward_loop_preserves_inactive_lanes(mergedregs, wave_size, monk
 def test_warm_predication_reads_changed_predicates_and_masks(wave_size, mergedregs, monkeypatch):
   wave = WaveState(wave_size - 1, RegisterLayout(wave_size, mergedregs))
   predicate, destination = IR3Register('p', 0, 0), IR3Register('r', 1, 0)
-  program = IR3Program((
-    IR3Instruction(0, 'predt', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(7),)),
-    IR3Instruction(0, 'predf', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(8),)),
-    IR3Instruction(0, 'prede', (), ()),
-    IR3Instruction(2, 'add.u', (destination,), (IR3Source(destination), IR3Source(1))),
-    IR3Instruction(0, 'end', (), ()),
-  ))
+  program = IR3Program((IR3Instruction('predt', (), ()), IR3Instruction('mov-immed', (destination,), (IR3Source(7),),
+    fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('predf', (), ()), IR3Instruction('mov-immed', (destination,),
+      (IR3Source(8),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), IR3Instruction('prede', (), ()), IR3Instruction('add.u',
+        (destination,), (IR3Source(destination), IR3Source(1))), IR3Instruction('end', (), ())))
   for phase in range(2):
     wave.pc, wave.done = 0, False
     wave.active_bits = sum(1 << fiber for fiber in range(wave.fiber_count) if fiber % 3 != phase)
@@ -267,7 +298,7 @@ def test_sequential_dispatch_reuses_reset_waves_while_allocations_are_pinned(fai
       workgroup_id_register=1,
       private_memory=PrivateMemory(address, 4, backing.size, True),
     ), (2, 2, 2), (65, 1, 1))
-  dispatch.__dict__['program'] = IR3Program((IR3Instruction(0, 'end', (), ()),))
+  dispatch.__dict__['program'] = IR3Program((IR3Instruction('end', (), ()),))
   def execute(group, program):
     assert pin.live and threading.get_ident() == owner
     assert program is dispatch.program
@@ -318,14 +349,17 @@ def test_pinned_sequential_private_memory_outputs(per_wave):
   assert (address & 0xffffffff) + output.nbytes < 2**32
   private = PrivateMemory(backing._buf, 16, backing.size - 8, per_wave)
   local, group, pointer, value, offset, private_offset = (IR3Register('r', index, 0) for index in range(6))
-  def move(dst, src): return IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(src),))
-  def alu(name, dst, *srcs): return IR3Instruction(2, name, (dst,), tuple(IR3Source(src) for src in srcs))
+  def move(dst, src):
+    bitset = 'mov-immed' if isinstance(src, int) else 'mov-const' if src.kind in ('c', 'hc') else 'mov-gpr'
+    return IR3Instruction(bitset, (dst,), (IR3Source(src),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32})
+  def alu(name, dst, *srcs): return IR3Instruction(name, (dst,), tuple((IR3Source(src) for src in srcs)))
   body = [alu('mull.u', value, group, size), alu('add.u', value, value, local), move(private_offset, 0),
-          IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(private_offset, value, 0, 1, 4)),
-          IR3Instruction(6, 'ldp.u32', (value,), (), memory=MemoryOperands(private_offset, None, 0, 1, 4)),
+          IR3Instruction('stp', (), (IR3Source(private_offset), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+          IR3Instruction('ldp', (value,), (IR3Source(private_offset),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
           alu('shl.b', offset, value, 2), move(pointer, IR3Register('c', 0, 0)), move(IR3Register('r', 2, 1), IR3Register('c', 0, 1)),
-          alu('add.u', pointer, pointer, offset), IR3Instruction(6, 'stg.u32', (), (), memory=MemoryOperands(pointer, value, 0, 1, 4)),
-          IR3Instruction(0, 'end', (), ())]
+          alu('add.u', pointer, pointer, offset), IR3Instruction('stg', (), (IR3Source(pointer), IR3Source(value)),
+            fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+          IR3Instruction('end', (), ())]
   dispatch = Dispatch(
     Shader(
       code=b'',

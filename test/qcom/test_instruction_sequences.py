@@ -5,30 +5,25 @@ from test.mockgpu.qcom.emu import IR3Program, RegisterLayout, WaveState
 from test.mockgpu.qcom.ir3 import IR3Instruction as Instruction, IR3Register as Register, IR3Source as Source
 
 def reg(number, kind='r', component=0): return Register(kind, number, component)
-def alu(category, name, dst, *srcs): return Instruction(category, name, (dst,), tuple(Source(src) for src in srcs))
-END = Instruction(0, 'end', (), ())
+def alu(category, name, dst, *srcs): return Instruction(name, (dst,), tuple((Source(src) for src in srcs)))
+def move(dst, src, src_type=mesa.TYPE_U32, dst_type=mesa.TYPE_U32):
+  return Instruction('mov-immed' if isinstance(src, int) else 'mov-gpr', (dst,), (Source(src),), fields={'SRC_TYPE': src_type, 'DST_TYPE': dst_type})
+END = Instruction('end', (), ())
 
 @pytest.mark.parametrize('merged', [False, True])
 @pytest.mark.parametrize('lanes', [4, 64, 128])
 @pytest.mark.parametrize('active', [0, 0b0101, -1])
-@pytest.mark.parametrize('body', [
-  (alu(2, 'add.u', reg(0), reg(1), 7), alu(2, 'xor.b', reg(2), reg(0), reg(2)),
-   alu(2, 'add.u', reg(1), reg(2), reg(0))),
-  (alu(2, 'add.u', reg(0, 'hr'), reg(0, 'hr'), 1), alu(2, 'xor.b', reg(2), reg(0), reg(1)),
-   alu(2, 'add.u', reg(0, 'hr', 1), reg(0, 'hr', 1), 3)),
-  (alu(2, 'mul.f', reg(0), reg(0), reg(1)), alu(2, 'add.f', reg(0), reg(0), reg(2))),
-  (alu(3, 'mad.f32', reg(0), reg(0), reg(1), reg(2)),
-   alu(3, 'mad.f32', reg(3), reg(1), reg(2), reg(3))),
-  (alu(1, 'mov.u32u32', reg(0), 0x80000000), alu(4, 'sin', reg(1), reg(0))),
-  (alu(1, 'mov.u32u32', reg(0), 0x80000000), alu(2, 'mul.f', reg(1), reg(0), reg(3))),
-  (Instruction(1, 'swz.u32u32', (reg(1), reg(0)), (Source(reg(0)), Source(reg(1)))),
-   alu(2, 'xor.b', reg(2), reg(0), reg(1))),
-  (alu(2, 'add.f', reg(0, 'hr'), reg(0), reg(1)), alu(1, 'cov.f16f32', reg(2), reg(0, 'hr'))),
-  (alu(2, 'mul.f', reg(0, 'hr'), reg(0), reg(1)), alu(1, 'cov.f16f32', reg(2), reg(0, 'hr'))),
-  (alu(1, 'cov.f32f16', reg(0, 'hr'), reg(0)), alu(1, 'cov.f16f32', reg(2), reg(0, 'hr'))),
-  (Instruction(1, 'cov.f32f16', (reg(0, 'hr'),), (Source(reg(0)),), rounding=mesa.ROUND_EVEN),
-   alu(1, 'cov.f16f32', reg(2), reg(0, 'hr'))),
-])
+@pytest.mark.parametrize('body', [(alu(2, 'add.u', reg(0), reg(1), 7), alu(2, 'xor.b', reg(2), reg(0), reg(2)), alu(2, 'add.u', reg(1), reg(2),
+  reg(0))), (alu(2, 'add.u', reg(0, 'hr'), reg(0, 'hr'), 1), alu(2, 'xor.b', reg(2), reg(0), reg(1)), alu(2, 'add.u', reg(0, 'hr', 1), reg(0,
+    'hr', 1), 3)), (alu(2, 'mul.f', reg(0), reg(0), reg(1)), alu(2, 'add.f', reg(0), reg(0), reg(2))), (alu(3, 'mad.f32', reg(0), reg(0), reg(1),
+      reg(2)), alu(3, 'mad.f32', reg(3), reg(1), reg(2), reg(3))), (move(reg(0), 2147483648), alu(4, 'sin', reg(1), reg(0))), (move(reg(0),
+        2147483648), alu(2, 'mul.f', reg(1), reg(0), reg(3))), (Instruction('swz', (reg(1), reg(0)), (Source(reg(0)), Source(reg(1))),
+          fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}), alu(2, 'xor.b', reg(2), reg(0), reg(1))), (alu(2, 'add.f', reg(0,
+            'hr'), reg(0), reg(1)), move(reg(2), reg(0, 'hr'), mesa.TYPE_F16, mesa.TYPE_F32)), (alu(2, 'mul.f', reg(0, 'hr'), reg(0), reg(1)),
+              move(reg(2), reg(0, 'hr'), mesa.TYPE_F16, mesa.TYPE_F32)), (move(reg(0, 'hr'), reg(0), mesa.TYPE_F32, mesa.TYPE_F16), move(reg(2),
+                reg(0, 'hr'), mesa.TYPE_F16, mesa.TYPE_F32)), (Instruction('mov-gpr', (reg(0, 'hr'),), (Source(reg(0)),),
+                  fields={'ROUND': mesa.ROUND_EVEN, 'SRC_TYPE': mesa.TYPE_F32, 'DST_TYPE': mesa.TYPE_F16}), move(reg(2), reg(0, 'hr'),
+                    mesa.TYPE_F16, mesa.TYPE_F32))])
 def test_sequence_matches_instruction_boundaries(merged, lanes, active, body):
   layout = RegisterLayout(128 if lanes == 128 else 64, mergedregs=merged)
   states = [WaveState(lanes, layout) for _ in range(2)]
@@ -47,7 +42,7 @@ def test_sequence_matches_instruction_boundaries(merged, lanes, active, body):
 
 def test_sequence_commits_before_unsupported_instruction():
   wave = WaveState(1, RegisterLayout(64))
-  body = (alu(1, 'mov.u32u32', reg(0), 4), alu(2, 'add.u', reg(0), reg(0), 3),
+  body = (move(reg(0), 4), alu(2, 'add.u', reg(0), reg(0), 3),
           alu(2, 'not_implemented', reg(1), reg(0), 0), END)
   with pytest.raises(NotImplementedError): IR3Program(body).execute(wave)
   assert wave.pc == 2 and wave.read_register(reg(0), 0) == 7

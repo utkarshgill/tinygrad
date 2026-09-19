@@ -4,7 +4,7 @@ from tinygrad import dtypes
 from tinygrad.device import Buffer
 from tinygrad.runtime.autogen import mesa
 import test.mockgpu.qcom.emu as qcom_emu
-from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, MemoryOperands, decode_ir3
+from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, IR3Source, decode_ir3
 from test.mockgpu.qcom.emu import (Shader, Dispatch, DispatchedWorkgroup, IR3Program, PrivateMemory, RegisterLayout,
                                  WaveState, WorkgroupBatch, BatchState)
 
@@ -12,7 +12,7 @@ def execute_instruction(state, instruction, local_memory=None):
   # A one-instruction shader uses the same executor as a dispatched shader.
   pc, done = state.pc, state.done
   state.pc, state.done = 0, False
-  try: IR3Program((instruction, IR3Instruction(0, 'end', (), ()))).execute(state, local_memory)
+  try: IR3Program((instruction, IR3Instruction('end', (), ()))).execute(state, local_memory)
   finally: state.pc, state.done = pc, done
 
 @pytest.mark.parametrize('fiber_count', (1, 63, 64, 65, 128))
@@ -120,16 +120,16 @@ def test_single_instruction_uses_current_predicate_mask():
   for fiber in range(2):
     state.write_register(dst, fiber, 99)
     state.write_register(predicate, fiber, fiber == 0)
-  execute_instruction(state, IR3Instruction(0, 'predt', (), ()))
-  execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(7),)))
+  execute_instruction(state, IR3Instruction('predt', (), ()))
+  execute_instruction(state, IR3Instruction('mov-immed', (dst,), (IR3Source(7),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}))
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [7, 99]
 
-  execute_instruction(state, IR3Instruction(0, 'predf', (), ()))
-  execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(8),)))
+  execute_instruction(state, IR3Instruction('predf', (), ()))
+  execute_instruction(state, IR3Instruction('mov-immed', (dst,), (IR3Source(8),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}))
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [7, 8]
 
   state.end_predicate()
-  execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (dst,), (IR3Source(9),)))
+  execute_instruction(state, IR3Instruction('mov-immed', (dst,), (IR3Source(9),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}))
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [9, 9]
 
 @pytest.mark.parametrize('mergedregs', [False, True])
@@ -139,9 +139,11 @@ def test_host_and_uop_reject_invalid_register(register, mergedregs):
   state = WaveState(1, RegisterLayout(64, mergedregs=mergedregs))
   with pytest.raises(ValueError): state.write_register(register, 0, 7)
   with pytest.raises(ValueError):
-    execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (register,), (IR3Source(7),)))
+    execute_instruction(state, IR3Instruction('mov-immed', (register,), (IR3Source(7),), fields={'SRC_TYPE': mesa.TYPE_U32,
+      'DST_TYPE': mesa.TYPE_U32}))
   with pytest.raises(ValueError):
-    execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (IR3Register('r', 0, 0),), (IR3Source(register),)))
+    execute_instruction(state, IR3Instruction('mov-gpr', (IR3Register('r', 0, 0),), (IR3Source(register),), fields={'SRC_TYPE': mesa.TYPE_U32,
+      'DST_TYPE': mesa.TYPE_U32}))
 
 @pytest.mark.parametrize('demotion', [False, True])
 def test_half_constant_addressing_and_integer_demotion(demotion):
@@ -154,7 +156,8 @@ def test_half_constant_addressing_and_integer_demotion(demotion):
   for component in range(4):
     dst = IR3Register('hr', 0, component)
     source = IR3Register('hc', 0, component)
-    execute_instruction(state, IR3Instruction(1, 'mov.u16u16', (dst,), (IR3Source(source),)))
+    execute_instruction(state, IR3Instruction('mov-const', (dst,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U16,
+      'DST_TYPE': mesa.TYPE_U16}))
     assert [state.read_register(dst, fiber) for fiber in range(fiber_count)] == [expected[component]] * fiber_count
 
 @pytest.mark.parametrize('mergedregs', [False, True])
@@ -166,7 +169,7 @@ def test_half_constant_float_demotion_rounds_before_alu(mergedregs, demotion):
   state.load_c(IR3Register('c', 0, 1), f32_bits(1.0 + 2**-11))
   dst, src = IR3Register('r', 0, 0), IR3Register('hr', 1, 0)
   state.write_register(src, 0, f16_bits(1.5))
-  execute_instruction(state, IR3Instruction(2, 'mul.f', (dst,), (IR3Source(IR3Register('hc', 0, 1)), IR3Source(src))))
+  execute_instruction(state, IR3Instruction('mul.f', (dst,), (IR3Source(IR3Register('hc', 0, 1)), IR3Source(src))))
   assert state.read_register(dst, 0) == f32_bits(1.5 if demotion else 3.0)
 
 def test_predicated_memory_checks_and_execution_use_same_mask():
@@ -180,9 +183,8 @@ def test_predicated_memory_checks_and_execution_use_same_mask():
     state.write_register(IR3Register('r', 0, 1), fiber, pointer >> 32)
     state.write_register(dst, fiber, 99)
     state.write_register(predicate, fiber, fiber == 0)
-  execute_instruction(state, IR3Instruction(0, 'predt', (), ()))
-  execute_instruction(state, IR3Instruction(6, 'ldg.u32', (dst,), (),
-                                             memory=MemoryOperands(address, None, 0, 1, 4)))
+  execute_instruction(state, IR3Instruction('predt', (), ()))
+  execute_instruction(state, IR3Instruction('ldg', (dst,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}))
   assert checked == [(ctypes.addressof(memory), 4)]
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [11, 99]
 
@@ -242,7 +244,8 @@ def test_execute_f16_to_f32_half_constant_sources(mergedregs, constant_demotion,
   state.write_register(destination, 1, 0xabcdef01)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(1, 'cov.f16f32', (destination,), (IR3Source(source),)))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_F16,
+    'DST_TYPE': mesa.TYPE_F32}))
 
   assert state.read_register(destination, 0) == expected
   assert state.read_register(destination, 1) == 0xabcdef01
@@ -328,7 +331,8 @@ def test_execute_captured_f32_to_f16_rtz_classes_and_inactive(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_f32_to_f16_round_even_classes_and_inactive(mergedregs):
   source, destination = IR3Register('r', 0, 3), IR3Register('hr', 1, 2)
-  instruction = IR3Instruction(1, 'cov.f32f16', (destination,), (IR3Source(source),), rounding=mesa.ROUND_EVEN)
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'ROUND': mesa.ROUND_EVEN, 'SRC_TYPE': mesa.TYPE_F32,
+    'DST_TYPE': mesa.TYPE_F16})
   values = (
     (f32_bits(0.0), 0x0000), (f32_bits(-0.0), 0x8000),
     (f32_bits(2**-25), 0x0000), (f32_bits(-(2**-25)), 0x8000),
@@ -409,7 +413,8 @@ def test_execute_f32_to_f16_constant_source(mergedregs):
   state.write_register(destination, 1, 0x4666)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(1, 'cov.f32f16', (destination,), (IR3Source(source),)))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_F32,
+    'DST_TYPE': mesa.TYPE_F16}))
 
   assert state.read_register(destination, 0) == f32_to_f16_rtz_bits(f32_bits(65520.0))
   assert state.read_register(destination, 1) == 0x4666
@@ -466,7 +471,8 @@ def test_execute_captured_s16_to_f32_extremes_and_inactive(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_s16_to_f32_conversion_all_signed16_values(mergedregs):
   source, destination = IR3Register('hr', 4, 0), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(1, 'cov.s16f32', (destination,), (IR3Source(source),), src_half=True, dst_half=False)
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'FULL': False, 'DST_HALF': False,
+    'SRC_TYPE': mesa.TYPE_S16, 'DST_TYPE': mesa.TYPE_F32})
   state = WaveState(128, RegisterLayout(128, mergedregs=mergedregs))
   for start in range(-32768, 32768, 128):
     values = range(start, start + 128)
@@ -500,7 +506,8 @@ def test_execute_s16_to_f32_half_constant_source(mergedregs, constant_demotion):
   state.write_register(destination, 1, 0xabcdef01)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(1, 'cov.s16f32', (destination,), (IR3Source(source),)))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_S16,
+    'DST_TYPE': mesa.TYPE_F32}))
 
   assert state.read_register(destination, 0) == s16_to_f32_bits(0x8001)
   assert state.read_register(destination, 1) == 0xabcdef01
@@ -544,15 +551,16 @@ def test_u16_to_f16_conversion_truncates_and_preserves_inactive(mergedregs):
     state.write_register(destination, fiber, 0x2222 if fiber == 4 else 0x1111)
   state.active_bits = 0b1111
 
-  execute_instruction(state, IR3Instruction(1, 'cov.u16f16', (destination,), (IR3Source(source),),
-                                             src_half=True, dst_half=True))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'FULL': False, 'DST_HALF': True,
+    'SRC_TYPE': mesa.TYPE_U16, 'DST_TYPE': mesa.TYPE_F16}))
 
   assert [state.read_register(destination, fiber) for fiber in range(5)] == [0x6800, 0x6800, 0x6801, 0x6801, 0x2222]
 
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_u16_to_f16_round_even_classes_and_inactive(mergedregs):
   source, destination = IR3Register('hr', 4, 0), IR3Register('hr', 0, 0)
-  instruction = IR3Instruction(1, 'cov.u16f16', (destination,), (IR3Source(source),), rounding=mesa.ROUND_EVEN)
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'ROUND': mesa.ROUND_EVEN, 'SRC_TYPE': mesa.TYPE_U16,
+    'DST_TYPE': mesa.TYPE_F16})
   values = ((0, 0x0000), (1, 0x3c00), (2048, 0x6800), (2049, 0x6800), (2050, 0x6801),
             (2051, 0x6802), (65504, 0x7bff), (65519, 0x7bff), (65520, 0x7c00), (65535, 0x7c00))
   state = WaveState(len(values) + 1, RegisterLayout(64, mergedregs=mergedregs))
@@ -572,8 +580,8 @@ def test_execute_u16_to_f16_round_even_classes_and_inactive(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_u16_to_f16_round_even_swz_alias(mergedregs):
   first, second = IR3Register('hr', 0, 0), IR3Register('hr', 0, 1)
-  instruction = IR3Instruction(1, 'swz.u16f16', (first, second), (IR3Source(second), IR3Source(first)),
-                               rounding=mesa.ROUND_EVEN)
+  instruction = IR3Instruction('swz', (first, second), (IR3Source(second), IR3Source(first)), fields={'ROUND': mesa.ROUND_EVEN,
+    'SRC_TYPE': mesa.TYPE_U16, 'DST_TYPE': mesa.TYPE_F16})
   values = ((2049, 65520), (2051, 1), (65535, 2))
   state = WaveState(len(values), RegisterLayout(64, mergedregs=mergedregs))
   for fiber, (first_value, second_value) in enumerate(values):
@@ -590,22 +598,23 @@ def test_execute_u16_to_f16_round_even_swz_alias(mergedregs):
     assert state.read_register(second, fiber) == result[1]
   assert (state.read_register(first, 2), state.read_register(second, 2)) == inactive
 
-@pytest.mark.parametrize('name, destination, source, rounding', [
-  ('cov.f32f16', IR3Register('hr', 0, 0), IR3Register('r', 1, 0), mesa.ROUND_POS_INF),
-  ('cov.u16f32', IR3Register('r', 0, 0), IR3Register('hr', 1, 0), mesa.ROUND_EVEN),
-  ('cov.f16f32', IR3Register('r', 0, 0), IR3Register('hr', 1, 0), True),
+@pytest.mark.parametrize('src_type, dst_type, destination, source, rounding', [
+  (mesa.TYPE_F32, mesa.TYPE_F16, IR3Register('hr', 0, 0), IR3Register('r', 1, 0), mesa.ROUND_POS_INF),
+  (mesa.TYPE_U16, mesa.TYPE_F32, IR3Register('r', 0, 0), IR3Register('hr', 1, 0), mesa.ROUND_EVEN),
+  (mesa.TYPE_F16, mesa.TYPE_F32, IR3Register('r', 0, 0), IR3Register('hr', 1, 0), True),
 ])
-def test_execute_rejects_invalid_cat1_rounding(name, destination, source, rounding):
+def test_execute_rejects_invalid_cat1_rounding(src_type, dst_type, destination, source, rounding):
   state = WaveState(1, RegisterLayout(64))
-  instruction = IR3Instruction(1, name, (destination,), (IR3Source(source),), rounding=rounding)
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'ROUND': rounding, 'SRC_TYPE': src_type,
+    'DST_TYPE': dst_type})
   with pytest.raises(NotImplementedError, match='rounding mode'):
     execute_instruction(state, instruction)
 
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_u16_to_f16_conversion_truncates_full_domain_in_batches(mergedregs):
   source, destination = IR3Register('hr', 4, 0), IR3Register('hr', 0, 0)
-  instruction = IR3Instruction(1, 'cov.u16f16', (destination,), (IR3Source(source),),
-                               src_half=True, dst_half=True)
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'FULL': False, 'DST_HALF': True,
+    'SRC_TYPE': mesa.TYPE_U16, 'DST_TYPE': mesa.TYPE_F16})
   state = WaveState(128, RegisterLayout(128, mergedregs=mergedregs))
   for start in range(0, 1 << 16, 128):
     values = range(start, start + 128)
@@ -618,7 +627,8 @@ def test_u16_to_f16_conversion_truncates_full_domain_in_batches(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_u16_to_f16_swz_conversion_reuses_rtz(mergedregs):
   first, second = IR3Register('hr', 0, 0), IR3Register('hr', 0, 1)
-  instruction = IR3Instruction(1, 'swz.u16f16', (first, second), (IR3Source(second), IR3Source(first)))
+  instruction = IR3Instruction('swz', (first, second), (IR3Source(second), IR3Source(first)), fields={'SRC_TYPE': mesa.TYPE_U16,
+    'DST_TYPE': mesa.TYPE_F16})
   values = ((2051, 65535), (65503, 65504), (1, 2))
   state = WaveState(len(values), RegisterLayout(64, mergedregs=mergedregs))
   for fiber, (first_value, second_value) in enumerate(values):
@@ -634,12 +644,12 @@ def test_u16_to_f16_swz_conversion_reuses_rtz(mergedregs):
     assert state.read_register(first, fiber) == expected[0]
     assert state.read_register(second, fiber) == expected[1]
 
-@pytest.mark.parametrize('name, destination_kind, expected, inactive', [
-  ('cov.u8s16', 'hr', [0x0000, 0x007f, 0xff80, 0xffff], 0x2222),
-  ('cov.u8s32', 'r', [0x00000000, 0x0000007f, 0xffffff80, 0xffffffff], 0x22222222),
+@pytest.mark.parametrize('dst_type, destination_kind, expected, inactive', [
+  (mesa.TYPE_S16, 'hr', [0x0000, 0x007f, 0xff80, 0xffff], 0x2222),
+  (mesa.TYPE_S32, 'r', [0x00000000, 0x0000007f, 0xffffff80, 0xffffffff], 0x22222222),
 ])
 @pytest.mark.parametrize('mergedregs', [False, True])
-def test_u8_signed_conversion_masks_and_sign_extends(name, destination_kind, expected, inactive, mergedregs):
+def test_u8_signed_conversion_masks_and_sign_extends(dst_type, destination_kind, expected, inactive, mergedregs):
   state = WaveState(5, RegisterLayout(64, mergedregs=mergedregs))
   source, destination = IR3Register('hr', 4, 0), IR3Register(destination_kind, 0, 0)
   for fiber, value in enumerate((0x00, 0x7f, 0x80, 0xff, 0x1ff)):
@@ -647,14 +657,14 @@ def test_u8_signed_conversion_masks_and_sign_extends(name, destination_kind, exp
     state.write_register(destination, fiber, inactive if fiber == 4 else 0x1111)
   state.active_bits = 0b1111
 
-  execute_instruction(state, IR3Instruction(1, name, (destination,), (IR3Source(source),),
-                                             src_half=True, dst_half=destination_kind == 'hr'))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'FULL': False,
+    'DST_HALF': destination_kind == 'hr', 'SRC_TYPE': mesa.TYPE_U8, 'DST_TYPE': dst_type}))
 
   assert [state.read_register(destination, fiber) for fiber in range(5)] == expected + [inactive]
 
 def test_execute_unsigned_compare():
   dst, left, right = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('c', 0, 0)
-  instruction = IR3Instruction(2, 'cmps.u', (dst,), (IR3Source(left), IR3Source(right)), condition='lt')
+  instruction = IR3Instruction('cmps.u', (dst,), (IR3Source(left), IR3Source(right)), fields={'COND': 0})
   state = WaveState(2, RegisterLayout(64))
   state.load_c(right, 5)
   state.write_register(left, 0, 4)
@@ -667,7 +677,7 @@ def test_execute_unsigned_compare():
 
 def test_execute_signed_compare_equal():
   dst, left = IR3Register('hr', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(2, 'cmps.s', (dst,), (IR3Source(left), IR3Source(-1)), condition='eq')
+  instruction = IR3Instruction('cmps.s', (dst,), (IR3Source(left), IR3Source(-1)), fields={'COND': 4})
   state = WaveState(2, RegisterLayout(64))
   state.write_register(left, 0, 0xffffffff)
   state.write_register(left, 1, 1)
@@ -679,7 +689,7 @@ def test_execute_signed_compare_equal():
 
 def test_execute_compare_writes_predicate_register():
   dst, left = IR3Register('p', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(2, 'cmps.u', (dst,), (IR3Source(left), IR3Source(0)), condition='ne')
+  instruction = IR3Instruction('cmps.u', (dst,), (IR3Source(left), IR3Source(0)), fields={'COND': 5})
   state = WaveState(2, RegisterLayout(64))
   state.write_register(left, 0, 7)
   state.write_register(left, 1, 0)
@@ -701,8 +711,8 @@ def test_comparison_source_precision_and_result_encoding(name, half, destination
   for fiber, (a, b) in enumerate(pairs):
     state.write_register(left, fiber, a)
     state.write_register(right, fiber, b)
-  execute_instruction(state, IR3Instruction(2, name, (dst,), (IR3Source(left), IR3Source(right)), condition=condition,
-                                           src_half=half, dst_half=destination_kind == 'hr'))
+  execute_instruction(state, IR3Instruction(name, (dst,), (IR3Source(left), IR3Source(right)), fields={'COND': {'lt': 0, 'le': 1, 'gt': 2,
+    'ge': 3, 'eq': 4, 'ne': 5}[condition], 'FULL': not half, 'DST_HALF': destination_kind == 'hr'}))
   mask = 0xffff if half else 0xffffffff
   for fiber, (a, b) in enumerate(pairs):
     if name == 'cmps.u': a, b = a & mask, b & mask
@@ -721,8 +731,8 @@ def test_float_compare_ordering_and_nan(half, destination_kind, condition, compa
   for fiber, (a, b) in enumerate(pairs):
     state.write_register(left, fiber, bits(a))
     state.write_register(right, fiber, bits(b))
-  execute_instruction(state, IR3Instruction(2, 'cmps.f', (dst,), (IR3Source(left), IR3Source(right)),
-                                           condition=condition, src_half=half, dst_half=destination_kind == 'hr'))
+  execute_instruction(state, IR3Instruction('cmps.f', (dst,), (IR3Source(left), IR3Source(right)), fields={'COND': {'lt': 0, 'le': 1, 'gt': 2,
+    'ge': 3, 'eq': 4, 'ne': 5}[condition], 'FULL': not half, 'DST_HALF': destination_kind == 'hr'}))
   assert [state.read_register(dst, fiber) for fiber in range(len(pairs))] == [int(compare(a, b)) for a, b in pairs]
 
 def test_float_compare_modifiers_and_active_mask():
@@ -732,8 +742,7 @@ def test_float_compare_modifiers_and_active_mask():
     state.write_register(src, fiber, f16_bits(value))
     state.write_register(dst, fiber, 7)
   state.active_bits = 0b111
-  instruction = IR3Instruction(2, 'cmps.f', (dst,), (
-    IR3Source(src, absolute=True, negate=True), IR3Source(0.0)), condition='lt')
+  instruction = IR3Instruction('cmps.f', (dst,), (IR3Source(src, absolute=True, negate=True), IR3Source(0.0)), fields={'COND': 0})
   execute_instruction(state, instruction)
   assert [state.read_register(dst, fiber) for fiber in range(4)] == [1, 0, 0, 7]
 
@@ -748,8 +757,8 @@ def test_half_integer_alu_wraps_before_destination_conversion(mergedregs, destin
   for fiber, (a, b) in enumerate(pairs):
     state.write_register(left, fiber, a)
     state.write_register(right, fiber, b)
-  execute_instruction(state, IR3Instruction(2, name, (dst,), (IR3Source(left), IR3Source(right)),
-                                           src_half=True, dst_half=destination_kind == 'hr'))
+  execute_instruction(state, IR3Instruction(name, (dst,), (IR3Source(left), IR3Source(right)), fields={'FULL': False,
+    'DST_HALF': destination_kind == 'hr'}))
   assert [state.read_register(dst, fiber) for fiber in range(len(pairs))] == [operation(a, b) & 0xffff for a, b in pairs]
 
 @pytest.mark.parametrize('mergedregs', [False, True])
@@ -757,8 +766,7 @@ def test_half_multiply_keeps_full_product(mergedregs):
   state = WaveState(1, RegisterLayout(64, mergedregs=mergedregs))
   dst, source = IR3Register('r', 0, 0), IR3Register('hr', 4, 0)
   state.write_register(source, 0, 0xffff)
-  execute_instruction(state, IR3Instruction(2, 'mull.u', (dst,), (IR3Source(source), IR3Source(source)),
-                                           src_half=True, dst_half=False))
+  execute_instruction(state, IR3Instruction('mull.u', (dst,), (IR3Source(source), IR3Source(source)), fields={'FULL': False, 'DST_HALF': False}))
   assert state.read_register(dst, 0) == 0xffff * 0xffff
 
 @pytest.mark.parametrize('category, name, source_count', [(2, 'add.u', 2), (3, 'sel.b32', 3)])
@@ -766,7 +774,7 @@ def test_half_multiply_keeps_full_product(mergedregs):
 def test_alu_rejects_source_width_mismatch(category, name, source_count, half, kind):
   state = WaveState(1, RegisterLayout(64))
   sources = (IR3Source(IR3Register(kind, 4, 0)),) + (IR3Source(1),) * (source_count - 1)
-  instruction = IR3Instruction(category, name, (IR3Register('r', 0, 0),), sources, src_half=half)
+  instruction = IR3Instruction(name, (IR3Register('r', 0, 0),), sources, fields={'FULL': not half})
   with pytest.raises(ValueError, match='encoded source width'): execute_instruction(state, instruction)
 
 @pytest.mark.parametrize('category, name, sources, half_value, full_value', [
@@ -777,14 +785,14 @@ def test_alu_rejects_source_width_mismatch(category, name, source_count, half, k
 def test_alu_effective_source_width_for_immediate_only(category, name, sources, half_value, full_value, src_half):
   state = WaveState(1, RegisterLayout(64))
   destination = IR3Register('r', 0, 0)
-  execute_instruction(state, IR3Instruction(category, name, (destination,), sources, src_half=src_half))
+  execute_instruction(state, IR3Instruction(name, (destination,), sources, fields={'FULL': not src_half}))
   assert state.read_register(destination, 0) == (half_value if src_half else full_value)
 
 @pytest.mark.parametrize('category, name, source_count', [(2, 'add.u', 2), (3, 'sel.b32', 3)])
 def test_alu_rejects_mixed_inferred_source_width(category, name, source_count):
   sources = (IR3Source(IR3Register('hr', 4, 0)), IR3Source(IR3Register('r', 8, 0))) + \
             (IR3Source(0),) * (source_count - 2)
-  instruction = IR3Instruction(category, name, (IR3Register('r', 0, 0),), sources)
+  instruction = IR3Instruction(name, (IR3Register('r', 0, 0),), sources)
   with pytest.raises(NotImplementedError, match='mixed source precision'):
     execute_instruction(WaveState(1, RegisterLayout(64)), instruction)
 
@@ -793,19 +801,20 @@ def test_alu_rejects_mixed_inferred_source_width(category, name, source_count):
   (3, 'sel.b32', (IR3Source(IR3Register('p', 0, 0)), IR3Source(IR3Register('hr', 4, 0)), IR3Source(0))),
 ])
 def test_alu_rejects_unsupported_register_kind_during_execution(category, name, sources):
-  instruction = IR3Instruction(category, name, (IR3Register('r', 0, 0),), sources)
+  instruction = IR3Instruction(name, (IR3Register('r', 0, 0),), sources)
   with pytest.raises(ValueError, match='encoded source width'):
     execute_instruction(WaveState(1, RegisterLayout(64)), instruction)
 
-@pytest.mark.parametrize('name, category, error', [('not.b', 2, ValueError), ('mov.u32u32', 1, NotImplementedError)])
+@pytest.mark.parametrize('name, category, error', [('not.b', 2, ValueError), ('mov-gpr', 1, NotImplementedError)])
 @pytest.mark.parametrize('count', [0, 2])
 def test_single_source_instruction_rejects_wrong_arity(name, category, error, count):
-  instruction = IR3Instruction(category, name, (IR3Register('r', 0, 0),), (IR3Source(IR3Register('r', 4, 0)),) * count)
+  instruction = IR3Instruction(name, (IR3Register('r', 0, 0),), (IR3Source(IR3Register('r', 4, 0)),) * count, fields={'SRC_TYPE': mesa.TYPE_U32,
+    'DST_TYPE': mesa.TYPE_U32})
   with pytest.raises(error): execute_instruction(WaveState(1, RegisterLayout(64)), instruction)
 
 def test_execute_half_unsigned_add():
   dst, left, right = IR3Register('hr', 0, 0), IR3Register('hr', 1, 0), IR3Register('hc', 0, 0)
-  instruction = IR3Instruction(2, 'add.u', (dst,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('add.u', (dst,), (IR3Source(left), IR3Source(right)))
   state = WaveState(2, RegisterLayout(64))
   state.load_c(IR3Register('c', 0, 0), 2)
   state.write_register(left, 0, 0xffff)
@@ -818,7 +827,7 @@ def test_execute_half_unsigned_add():
 
 def test_execute_half_unsigned_subtract():
   dst, left = IR3Register('hr', 0, 0), IR3Register('hr', 1, 0)
-  instruction = IR3Instruction(2, 'sub.u', (dst,), (IR3Source(left), IR3Source(1)))
+  instruction = IR3Instruction('sub.u', (dst,), (IR3Source(left), IR3Source(1)))
   state = WaveState(2, RegisterLayout(64))
   state.write_register(left, 0, 0)
   state.write_register(left, 1, 5)
@@ -830,7 +839,7 @@ def test_execute_half_unsigned_subtract():
 
 def test_execute_unsigned_low_half_multiply():
   dst, left, right = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('r', 2, 0)
-  instruction = IR3Instruction(2, 'mull.u', (dst,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('mull.u', (dst,), (IR3Source(left), IR3Source(right)))
   state = WaveState(1, RegisterLayout(64))
   state.write_register(left, 0, 0xffff0003)
   state.write_register(right, 0, 0xabcd0004)
@@ -854,7 +863,7 @@ def test_execute_shift_right_or():
 def test_execute_shift_right_or_register_width(source_kind, destination_kind):
   dst = IR3Register(destination_kind, 0, 0)
   sources = tuple(IR3Register(source_kind, number, 0) for number in (1, 2, 3))
-  instruction = IR3Instruction(3, 'shrg', (dst,), tuple(IR3Source(source) for source in sources))
+  instruction = IR3Instruction('shrg', (dst,), tuple((IR3Source(source) for source in sources)))
   amounts = (0, 15, 16, 31, 32, 33)
   state = WaveState(len(amounts), RegisterLayout(64))
   for fiber, amount in enumerate(amounts):
@@ -873,7 +882,7 @@ def test_execute_shift_right_or_register_width(source_kind, destination_kind):
 def test_execute_multiply_add_shifted_mixed_16():
   dst = IR3Register('r', 0, 0)
   sources = (IR3Register('r', 1, 0), IR3Register('r', 2, 0), IR3Register('r', 3, 0))
-  instruction = IR3Instruction(3, 'madsh.m16', (dst,), tuple(IR3Source(source) for source in sources))
+  instruction = IR3Instruction('madsh.m16', (dst,), tuple((IR3Source(source) for source in sources)))
   inputs = ((3, 4 << 16, 5), (0xffff0003, 0x0004abcd, 5), (0xffffffff, 0xffffffff, 0xffffffff))
   state = WaveState(len(inputs), RegisterLayout(64))
   for fiber, values in enumerate(inputs):
@@ -887,8 +896,7 @@ def test_execute_multiply_add_shifted_mixed_16():
 def test_execute_select_uses_nonzero_condition(name, kind):
   dst = IR3Register(kind, 0, 0)
   true_value, condition, false_value = (IR3Register(kind, number, 0) for number in range(1, 4))
-  instruction = IR3Instruction(3, name, (dst,), tuple(
-    IR3Source(register) for register in (true_value, condition, false_value)))
+  instruction = IR3Instruction(name, (dst,), tuple((IR3Source(register) for register in (true_value, condition, false_value))))
   inputs = ((11, 1, 22), (33, 0, 44), (55, 2, 66), (77, 0x8000, 88))
   state = WaveState(len(inputs), RegisterLayout(64))
   for fiber, values in enumerate(inputs):
@@ -901,7 +909,7 @@ def test_execute_select_uses_nonzero_condition(name, kind):
 
 def test_move_execution_uses_decoded_conversion_types():
   source, destination = IR3Register('r', 1, 0), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(1, 'cov.s32f32', (destination,), (IR3Source(source),))
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_S32, 'DST_TYPE': mesa.TYPE_F32})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, 0xfffffffd)
   execute_instruction(state, instruction)
@@ -918,7 +926,7 @@ def test_execute_u32_immediate_move():
 
 def test_execute_u16_register_move():
   destination, source = IR3Register('hr', 0, 2), IR3Register('hr', 1, 1)
-  instruction = IR3Instruction(1, 'mov.u16u16', (destination,), (IR3Source(source),))
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U16, 'DST_TYPE': mesa.TYPE_U16})
   state = WaveState(3, RegisterLayout(64))
   for fiber, value in enumerate((0, 0x8000, 0xffff)): state.write_register(source, fiber, value)
 
@@ -941,7 +949,7 @@ def test_execute_u8_to_u8_immediate_move_masks_inactive(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_u8_to_u8_register_move_copies_half_slot_storage(mergedregs):
   source, destination = IR3Register('hr', 2, 1), IR3Register('hr', 1, 0)
-  instruction = IR3Instruction(1, 'mov.u8u8', (destination,), (IR3Source(source),))
+  instruction = IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U8, 'DST_TYPE': mesa.TYPE_U8})
   state = WaveState(3, RegisterLayout(64, mergedregs=mergedregs))
   for fiber, value in enumerate((0x1234, 0xabcd, 0xff00)):
     state.write_register(source, fiber, value)
@@ -1141,7 +1149,8 @@ def test_execute_cat1_swz_half_full_alias_snapshots_sources(mergedregs):
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_cat1_swz_half_swap(mergedregs):
   first, second = IR3Register('hr', 0, 0), IR3Register('hr', 0, 1)
-  instruction = IR3Instruction(1, 'swz.u16u16', (first, second), (IR3Source(second), IR3Source(first)))
+  instruction = IR3Instruction('swz', (first, second), (IR3Source(second), IR3Source(first)), fields={'SRC_TYPE': mesa.TYPE_U16,
+    'DST_TYPE': mesa.TYPE_U16})
   state = WaveState(3, RegisterLayout(64, mergedregs=mergedregs))
   for fiber, values in enumerate(((1, 2), (3, 4), (5, 6))):
     state.write_register(first, fiber, values[0])
@@ -1261,15 +1270,7 @@ def test_execute_add_source_modifiers():
   dst = IR3Register('r', 0, 0)
   src0 = IR3Register('r', 1, 0)
   src1 = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(
-      IR3Source(src0, absolute=True),
-      IR3Source(src1, negate=True),
-    ),
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(src0, absolute=True), IR3Source(src1, negate=True)))
   state = WaveState(1, RegisterLayout(64))
 
   state.write_register(src0, 0, f32_bits(-2.0))
@@ -1296,8 +1297,8 @@ def test_execute_absneg_f_bit_modifiers_and_inactive_lane(mergedregs, half):
   )
   source, destination = IR3Register(kind, 1, 0), IR3Register(kind, 0, 0)
   for source_bits, absolute, negate, expected in cases:
-    instruction = IR3Instruction(2, 'absneg.f', (destination,), (IR3Source(source, absolute=absolute, negate=negate),),
-                                 src_half=half, dst_half=half)
+    instruction = IR3Instruction('absneg.f', (destination,), (IR3Source(source, absolute=absolute, negate=negate),), fields={'FULL': not half,
+      'DST_HALF': half})
     state = WaveState(2, RegisterLayout(64, mergedregs=mergedregs))
     state.write_register(source, 0, source_bits)
     state.write_register(source, 1, source_bits)
@@ -1328,9 +1329,8 @@ def test_execute_absneg_s_modifiers_signed_width_conversion(mergedregs, source_h
   for absolute, negate in ((False, False), (True, False), (False, True), (True, True)):
     for fiber in range(len(source_values)):
       state.write_register(destination, fiber, 0x2222 if destination_half else 0x22222222)
-    execute_instruction(state, IR3Instruction(
-      2, 'absneg.s', (destination,), (IR3Source(source, absolute=absolute, negate=negate),),
-      src_half=source_half, dst_half=destination_half))
+    execute_instruction(state, IR3Instruction('absneg.s', (destination,), (IR3Source(source, absolute=absolute, negate=negate),),
+      fields={'FULL': not source_half, 'DST_HALF': destination_half}))
 
     expected = []
     for value in source_values:
@@ -1361,9 +1361,8 @@ def test_execute_absneg_s_source_forms(mergedregs, source_form):
   state.write_register(destination, 1, 0x22222222)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(
-    2, 'absneg.s', (destination,), (IR3Source(source, absolute=True, negate=True),),
-    src_half=False, dst_half=False))
+  execute_instruction(state, IR3Instruction('absneg.s', (destination,), (IR3Source(source, absolute=True, negate=True),), fields={'FULL': True,
+    'DST_HALF': False}))
 
   assert state.read_register(destination, 0) == 0xfffffff9
   assert state.read_register(destination, 1) == 0x22222222
@@ -1386,7 +1385,7 @@ def test_execute_captured_absneg_s_repeat(mergedregs):
 @pytest.mark.parametrize('value', [-2.0, -0.5, 0.0, 1.0, 3.0])
 def test_execute_cat4_exp2(value):
   dst, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(4, 'exp2', (dst,), (IR3Source(source),), src_half=False, dst_half=False)
+  instruction = IR3Instruction('exp2', (dst,), (IR3Source(source),), fields={'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, f32_bits(value))
 
@@ -1397,8 +1396,7 @@ def test_execute_cat4_exp2(value):
 
 def test_execute_cat4_exp2_source_modifier_and_half_conversion():
   source, destination = IR3Register('hr', 1, 0), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(4, 'hexp2', (destination,), (IR3Source(source, absolute=True, negate=True),),
-                               src_half=True, dst_half=False)
+  instruction = IR3Instruction('hexp2', (destination,), (IR3Source(source, absolute=True, negate=True),), fields={'FULL': False, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, f16_bits(-1.5))
 
@@ -1409,8 +1407,7 @@ def test_execute_cat4_exp2_source_modifier_and_half_conversion():
 
 def test_execute_cat4_exp2_repeat_source():
   destination, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(4, 'exp2', (destination,), (IR3Source(source, repeat=True),), repeat=1,
-                               src_half=False, dst_half=False)
+  instruction = IR3Instruction('exp2', (destination,), (IR3Source(source, repeat=True),), fields={'REPEAT': 1, 'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, f32_bits(0.0))
   state.write_register(IR3Register('r', 1, 1), 0, f32_bits(1.0))
@@ -1437,8 +1434,7 @@ def test_execute_floor_classes_and_inactive_lane(mergedregs, half):
   state.write_register(destination, len(values), 0x3555 if half else f32_bits(7.0))
   state.active_bits = (1 << len(values)) - 1
 
-  execute_instruction(state, IR3Instruction(2, 'floor.f', (destination,), (IR3Source(source),),
-                                             src_half=half, dst_half=half))
+  execute_instruction(state, IR3Instruction('floor.f', (destination,), (IR3Source(source),), fields={'FULL': not half, 'DST_HALF': half}))
 
   for fiber, value in enumerate(values):
     result = state.read_register(destination, fiber)
@@ -1467,8 +1463,8 @@ def test_execute_floor_mixed_precision(mergedregs, source_half, destination_half
     state.write_register(source, fiber, source_bits(value))
     state.write_register(destination, fiber, 0x3555 if destination_half else f32_bits(7.0))
 
-  execute_instruction(state, IR3Instruction(2, 'floor.f', (destination,), (IR3Source(source),),
-                                             src_half=source_half, dst_half=destination_half))
+  execute_instruction(state, IR3Instruction('floor.f', (destination,), (IR3Source(source),), fields={'FULL': not source_half,
+    'DST_HALF': destination_half}))
 
   for fiber, value in enumerate(values):
     rounded_source = struct.unpack('<e', struct.pack('<e', value))[0] if source_half else value
@@ -1489,9 +1485,8 @@ def test_execute_captured_floor_modifier_and_repeat(mergedregs):
   execute_instruction(state, instruction)
   assert [state.read_register(destination, fiber) for fiber in range(3)] == [f32_bits(-4.0), f32_bits(7.0), f32_bits(-4.0)]
 
-  repeated = IR3Instruction(2, 'floor.f', (IR3Register('r', 6, 0),),
-                            (IR3Source(IR3Register('r', 7, 0), repeat=True, absolute=True),), repeat=3,
-                            src_half=False, dst_half=False)
+  repeated = IR3Instruction('floor.f', (IR3Register('r', 6, 0),), (IR3Source(IR3Register('r', 7, 0), repeat=True, absolute=True),),
+    fields={'REPEAT': 3, 'FULL': True, 'DST_HALF': False})
   for fiber in range(3):
     for component, value in enumerate((-3.75, -0.5, 0.5, 2.0)):
       state.write_register(IR3Register('r', 7, component), fiber, f32_bits(value))
@@ -1515,8 +1510,8 @@ def test_execute_sin_reduced_range_mixed_precision(mergedregs, source_half, dest
     state.write_register(source, fiber, source_bits(value))
     state.write_register(destination, fiber, 0x3555 if destination_half else f32_bits(7.0))
 
-  execute_instruction(state, IR3Instruction(4, 'sin', (destination,), (IR3Source(source),),
-                                            src_half=source_half, dst_half=destination_half))
+  execute_instruction(state, IR3Instruction('sin', (destination,), (IR3Source(source),), fields={'FULL': not source_half,
+    'DST_HALF': destination_half}))
 
   for fiber, value in enumerate(values):
     rounded_source = struct.unpack('<e', struct.pack('<e', value))[0] if source_half else value
@@ -1536,9 +1531,8 @@ def test_execute_sin_reduced_range_mixed_precision(mergedregs, source_half, dest
 
 @pytest.mark.parametrize('mergedregs', [False, True])
 def test_execute_sin_repeat_and_inactive(mergedregs):
-  instruction = IR3Instruction(4, 'sin', (IR3Register('r', 0, 0),),
-                               (IR3Source(IR3Register('r', 1, 0), repeat=True),), repeat=3,
-                               src_half=False, dst_half=False)
+  instruction = IR3Instruction('sin', (IR3Register('r', 0, 0),), (IR3Source(IR3Register('r', 1, 0), repeat=True),), fields={'REPEAT': 3,
+    'FULL': True, 'DST_HALF': False})
   values = (-1.5, -0.5, -0.0, 0.5)
   state = WaveState(3, RegisterLayout(64, mergedregs=mergedregs))
   for fiber in range(3):
@@ -1597,7 +1591,7 @@ def test_execute_captured_reciprocal(mergedregs):
 ])
 def test_execute_cat4_log2_classes(value, expected):
   source, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
-  instruction = IR3Instruction(4, 'log2', (destination,), (IR3Source(source),), src_half=False, dst_half=False)
+  instruction = IR3Instruction('log2', (destination,), (IR3Source(source),), fields={'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(source, 0, f32_bits(value))
 
@@ -1647,7 +1641,7 @@ def test_execute_hlog2_half_source_to_full_destination():
 
 def test_execute_float_multiply():
   dst, left, right = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('r', 2, 0)
-  instruction = IR3Instruction(2, 'mul.f', (dst,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('mul.f', (dst,), (IR3Source(left), IR3Source(right)))
   state = WaveState(1, RegisterLayout(64))
   state.write_register(left, 0, f32_bits(1.5))
   state.write_register(right, 0, f32_bits(-2.0))
@@ -1674,8 +1668,7 @@ def test_execute_max_f_register_operands(half):
   bits = f16_bits if half else f32_bits
   values = ((-3.5, -1.25), (2.0, 1.5), (0.25, 4.0))
   left, right, destination = (IR3Register(kind, register, 0) for register in (1, 2, 0))
-  instruction = IR3Instruction(2, 'max.f', (destination,), (IR3Source(left), IR3Source(right)),
-                               src_half=half, dst_half=half)
+  instruction = IR3Instruction('max.f', (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': not half, 'DST_HALF': half})
   state = WaveState(len(values), RegisterLayout(64))
   for fiber, (left_value, right_value) in enumerate(values):
     state.write_register(left, fiber, bits(left_value))
@@ -1693,8 +1686,7 @@ def test_execute_max_f_matches_maximum_number_nan_and_zero(half):
   left, right, destination = (IR3Register(kind, register, 0) for register in (1, 2, 0))
   cases = ((nan, one, one), (one, nan, one), (negative_zero, positive_zero, positive_zero),
            (positive_zero, negative_zero, positive_zero), (negative_zero, negative_zero, negative_zero))
-  instruction = IR3Instruction(2, 'max.f', (destination,), (IR3Source(left), IR3Source(right)),
-                               src_half=half, dst_half=half)
+  instruction = IR3Instruction('max.f', (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': not half, 'DST_HALF': half})
   state = WaveState(len(cases), RegisterLayout(64))
   for fiber, (left_value, right_value, _) in enumerate(cases):
     state.write_register(left, fiber, left_value)
@@ -1724,8 +1716,7 @@ def test_execute_max_u_compares_unsigned_source_bits(half):
   kind, mask = ('hr', 0xffff) if half else ('r', 0xffffffff)
   values = ((0, mask), (mask, 1), (1 << (15 if half else 31), 1))
   left, right, destination = (IR3Register(kind, register, 0) for register in (1, 2, 0))
-  instruction = IR3Instruction(2, 'max.u', (destination,), (IR3Source(left), IR3Source(right)),
-                               src_half=half, dst_half=half)
+  instruction = IR3Instruction('max.u', (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': not half, 'DST_HALF': half})
   state = WaveState(len(values), RegisterLayout(64))
   for fiber, (left_value, right_value) in enumerate(values):
     state.write_register(left, fiber, left_value)
@@ -1749,8 +1740,8 @@ def test_execute_signed_minmax(name, select, half, destination_half, mergedregs)
   for fiber, (a, b) in enumerate(pairs):
     state.write_register(left, fiber, a)
     state.write_register(right, fiber, b)
-  execute_instruction(state, IR3Instruction(2, name, (destination,), (IR3Source(left), IR3Source(right)),
-                                           src_half=half, dst_half=destination_half))
+  execute_instruction(state, IR3Instruction(name, (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': not half,
+    'DST_HALF': destination_half}))
   mask = 0xffff if destination_half else 0xffffffff
   assert [state.read_register(destination, fiber) for fiber in range(len(pairs))] == [select(a, b) & mask for a, b in pairs]
 
@@ -1774,8 +1765,7 @@ def test_execute_min_u_unsigned_boundaries_and_inactive(mergedregs, half):
   values = ((0, mask), (mask, 1), (sign_bit, 1), (0x1234, 0x1234),
             (0xabcd if half else 0xdeadbeef, 0x1234 if half else 0x10000000))
   left, right = IR3Register(kind, 1, 0), IR3Register(kind, 2, 0)
-  instruction = IR3Instruction(2, 'min.u', (left,), (IR3Source(left), IR3Source(right)),
-                               src_half=half, dst_half=half)
+  instruction = IR3Instruction('min.u', (left,), (IR3Source(left), IR3Source(right)), fields={'FULL': not half, 'DST_HALF': half})
   state = WaveState(len(values), RegisterLayout(64, mergedregs=mergedregs))
   inactive = mask ^ (0x1111 if half else 0x11111111)
   for fiber, (left_value, right_value) in enumerate(values):
@@ -1804,8 +1794,8 @@ def test_execute_mad_f32_from_mnist_shader():
 
 def test_execute_mad_f32_rounds_product_before_add():
   destination, left, right, addend = (IR3Register('r', number, 0) for number in range(4))
-  instruction = IR3Instruction(3, 'mad.f32', (destination,), tuple(
-    IR3Source(register) for register in (left, right, addend)), src_half=False, dst_half=False)
+  instruction = IR3Instruction('mad.f32', (destination,), tuple((IR3Source(register) for register in (left, right, addend))),
+    fields={'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(left, 0, f32_bits(1.0 + 2**-23))
   state.write_register(right, 0, f32_bits(1.0 - 2**-23))
@@ -1817,8 +1807,8 @@ def test_execute_mad_f32_rounds_product_before_add():
 
 def test_execute_mad_f32_preserves_values_across_masked_calls():
   destination, left, right, addend = (IR3Register('r', number, 0) for number in range(4))
-  instruction = IR3Instruction(3, 'mad.f32', (destination,), tuple(
-    IR3Source(register) for register in (left, right, addend)), src_half=False, dst_half=False)
+  instruction = IR3Instruction('mad.f32', (destination,), tuple((IR3Source(register) for register in (left, right, addend))),
+    fields={'FULL': True, 'DST_HALF': False})
   state = WaveState(3, RegisterLayout(64))
   for fiber, values in enumerate(((2.0, 3.0, 1.0), (4.0, 5.0, 2.0), (6.0, 7.0, 3.0))):
     for source, value in zip((left, right, addend), values, strict=True): state.write_register(source, fiber, f32_bits(value))
@@ -1836,8 +1826,8 @@ def test_execute_mad_f32_preserves_values_across_masked_calls():
 
 def test_execute_mad_f32_repeat_advances_repeated_source_and_destination():
   destination, left, right, addend = (IR3Register('r', number, 0) for number in range(4))
-  instruction = IR3Instruction(3, 'mad.f32', (destination,), (
-    IR3Source(left, repeat=True), IR3Source(right), IR3Source(addend)), repeat=1, src_half=False, dst_half=False)
+  instruction = IR3Instruction('mad.f32', (destination,), (IR3Source(left, repeat=True), IR3Source(right), IR3Source(addend)),
+    fields={'REPEAT': 1, 'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(left, 0, f32_bits(2.0))
   state.write_register(IR3Register('r', 1, 1), 0, f32_bits(4.0))
@@ -1852,9 +1842,8 @@ def test_execute_mad_f32_repeat_advances_repeated_source_and_destination():
 def test_execute_mad_f32_repeat_reads_fixed_alias_each_cycle():
   destination = IR3Register('r', 0, 0)
   repeated, fixed, aliased = IR3Register('r', 1, 0), IR3Register('r', 2, 0), IR3Register('r', 0, 0)
-  instruction = IR3Instruction(3, 'mad.f32', (destination,), (
-    IR3Source(repeated, repeat=True), IR3Source(fixed), IR3Source(aliased)),
-    repeat=1, src_half=False, dst_half=False)
+  instruction = IR3Instruction('mad.f32', (destination,), (IR3Source(repeated, repeat=True), IR3Source(fixed), IR3Source(aliased)),
+    fields={'REPEAT': 1, 'FULL': True, 'DST_HALF': False})
   state = WaveState(1, RegisterLayout(64))
   state.write_register(destination, 0, f32_bits(1.0))
   state.write_register(repeated, 0, f32_bits(2.0))
@@ -1869,9 +1858,8 @@ def test_execute_mad_f32_repeat_reads_fixed_alias_each_cycle():
 def test_execute_mad_f32_applies_source_negation_saturation_and_half_conversion():
   destination = IR3Register('hr', 0, 0)
   sources = tuple(IR3Register('r', number, 0) for number in range(1, 4))
-  instruction = IR3Instruction(3, 'mad.f32', (destination,), tuple(
-    (IR3Source(sources[0], negate=True), IR3Source(sources[1]), IR3Source(sources[2]))),
-    sat=True, src_half=False, dst_half=True)
+  instruction = IR3Instruction('mad.f32', (destination,), tuple((IR3Source(sources[0], negate=True), IR3Source(sources[1]),
+    IR3Source(sources[2]))), fields={'SAT': True, 'FULL': True, 'DST_HALF': True})
   state = WaveState(3, RegisterLayout(64))
   for fiber, values in enumerate(((-2.0, 3.0, 1.0), (-0.5, 3.0, -1.0), (2.0, 0.5, -1.0))):
     for source, value in zip(sources, values, strict=True): state.write_register(source, fiber, f32_bits(value))
@@ -1893,12 +1881,7 @@ def test_execute_half_add():
   dst = IR3Register('hr', 0, 0)
   src0 = IR3Register('hr', 1, 0)
   src1 = IR3Register('hr', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(IR3Source(src0), IR3Source(src1)),
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(src0), IR3Source(src1)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(src0, 0, f16_bits(1.5))
@@ -1915,12 +1898,7 @@ def test_execute_half_to_full_add_rounds_to_half():
   dst = IR3Register('r', 0, 0)
   src0 = IR3Register('hr', 1, 0)
   src1 = IR3Register('hr', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(IR3Source(src0), IR3Source(src1)),
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(src0), IR3Source(src1)))
   state = WaveState(1, RegisterLayout(64))
 
   state.write_register(src0, 0, f16_bits(1.0))
@@ -1934,12 +1912,7 @@ def test_execute_full_to_half_add():
   dst = IR3Register('hr', 0, 0)
   src0 = IR3Register('r', 1, 0)
   src1 = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(IR3Source(src0), IR3Source(src1)),
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(src0), IR3Source(src1)))
   state = WaveState(1, RegisterLayout(64))
 
   state.write_register(src0, 0, f32_bits(1.0004))
@@ -1976,9 +1949,9 @@ def test_execute_branch_or_reconverges():
   predicate0, predicate1 = IR3Register('p', 0, 0), IR3Register('p', 0, 1)
   destination, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   instructions = [
-    IR3Instruction(0, 'brao', (), (IR3Source(predicate0), IR3Source(predicate1), IR3Source(2))),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(source),)),
-    IR3Instruction(0, 'end', (), (), jp=True),
+    IR3Instruction('brao', (), (IR3Source(predicate0), IR3Source(predicate1), IR3Source(2))),
+    IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('end', (), (), fields={'JP': True}),
   ]
   state = WaveState(2, RegisterLayout(64))
   state.write_register(predicate0, 0, 1)
@@ -1998,9 +1971,9 @@ def test_execute_single_predicate_branch_reconverges():
   predicate = IR3Register('p', 0, 0)
   destination, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   instructions = [
-    IR3Instruction(0, 'br', (), (IR3Source(predicate), IR3Source(2))),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(source),)),
-    IR3Instruction(0, 'end', (), (), jp=True),
+    IR3Instruction('br', (), (IR3Source(predicate), IR3Source(2))),
+    IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('end', (), (), fields={'JP': True}),
   ]
   state = WaveState(2, RegisterLayout(64))
   state.write_register(predicate, 0, 1)
@@ -2018,10 +1991,10 @@ def test_execute_predicated_region():
   destination, source = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   predicate = IR3Register('p', 0, 0)
   instructions = [
-    IR3Instruction(0, 'predt', (), ()),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(source),)),
-    IR3Instruction(0, 'prede', (), ()),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('predt', (), ()),
+    IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('prede', (), ()),
+    IR3Instruction('end', (), ()),
   ]
   state = WaveState(2, RegisterLayout(64))
   state.write_register(predicate, 0, 1)
@@ -2044,8 +2017,7 @@ def test_execute_bitwise_and_writes_predicate():
   state.write_register(left, 1, 0xffff)
   state.write_register(right, 1, 0)
 
-  execute_instruction(state, IR3Instruction(
-    2, 'and.b', (destination,), (IR3Source(left), IR3Source(right)), src_half=True, dst_half=False))
+  execute_instruction(state, IR3Instruction('and.b', (destination,), (IR3Source(left), IR3Source(right)), fields={'FULL': False, 'DST_HALF': False}))
 
   assert [state.read_register(destination, fiber) for fiber in range(2)] == [1, 0]
 
@@ -2066,7 +2038,7 @@ def test_execute_constant_folded_source_preserves_argument_binding(wave_size, me
   state.load_c(IR3Register('c', 0, 0), constant)
   state.active_bits = sum(1 << fiber for fiber, enabled in enumerate(active) if enabled)
 
-  if batched: IR3Program((instruction, IR3Instruction(0, 'end', (), ()))).execute(state)
+  if batched: IR3Program((instruction, IR3Instruction('end', (), ()))).execute(state)
   else: execute_instruction(state, instruction)
 
   assert [state.read_register(destination, fiber) for fiber in range(2)] == expected
@@ -2074,10 +2046,10 @@ def test_execute_constant_folded_source_preserves_argument_binding(wave_size, me
 def test_execute_jump_skips_instruction():
   destination, skipped, reached = (IR3Register('r', number, 0) for number in range(3))
   instructions = [
-    IR3Instruction(0, 'jump', (), (IR3Source(2),)),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(skipped),)),
-    IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(reached),)),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('jump', (), (IR3Source(2),)),
+    IR3Instruction('mov-gpr', (destination,), (IR3Source(skipped),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('mov-gpr', (destination,), (IR3Source(reached),), fields={'SRC_TYPE': mesa.TYPE_U32, 'DST_TYPE': mesa.TYPE_U32}),
+    IR3Instruction('end', (), ()),
   ]
   state = WaveState(1, RegisterLayout(64))
   state.write_register(skipped, 0, 11)
@@ -2133,7 +2105,8 @@ def test_uop_write_uses_merged_register_storage():
   state = WaveState(1, RegisterLayout(64, mergedregs=True))
   destination = IR3Register('r', 0, 0)
 
-  execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(0xabcdef12),)))
+  execute_instruction(state, IR3Instruction('mov-immed', (destination,), (IR3Source(2882400018),), fields={'SRC_TYPE': mesa.TYPE_U32,
+    'DST_TYPE': mesa.TYPE_U32}))
 
   assert state.read_register(IR3Register('hr', 0, 0), 0) == 0xef12
   assert state.read_register(IR3Register('hr', 0, 1), 0) == 0xabcd
@@ -2150,7 +2123,8 @@ def test_uop_copy_reconstructs_merged_register_and_preserves_inactive_lane(wave_
     state.write_register(destination, fiber, initial_destination)
   state.active_bits = 0b101
 
-  execute_instruction(state, IR3Instruction(1, 'mov.u32u32', (destination,), (IR3Source(source),)))
+  execute_instruction(state, IR3Instruction('mov-gpr', (destination,), (IR3Source(source),), fields={'SRC_TYPE': mesa.TYPE_U32,
+    'DST_TYPE': mesa.TYPE_U32}))
 
   assert [state.read_register(destination, fiber) for fiber in range(3)] == [0xabcd1234, 0x0badf00d, 0x13579abc]
 
@@ -2158,12 +2132,7 @@ def test_execute_add_constant_source():
   dst = IR3Register('r', 0, 0)
   src = IR3Register('r', 1, 0)
   constant = IR3Register('c', 3, 1)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(IR3Source(src), IR3Source(constant)),
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(src), IR3Source(constant)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(src, 0, f32_bits(1.0))
@@ -2195,12 +2164,7 @@ def test_execute_arithmetic_shift_right_register():
   dst = IR3Register('r', 0, 2)
   value = IR3Register('r', 1, 0)
   shift = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='ashr.b',
-    dsts=(dst,),
-    srcs=(IR3Source(value), IR3Source(shift)),
-  )
+  instruction = IR3Instruction(bitset='ashr.b', dsts=(dst,), srcs=(IR3Source(value), IR3Source(shift)))
   state = WaveState(4, RegisterLayout(64))
 
   state.write_register(value, 0, 0xfffffff8)
@@ -2222,12 +2186,7 @@ def test_execute_arithmetic_shift_right_register():
 def test_execute_logical_shift_right():
   dst = IR3Register('r', 0, 2)
   value = IR3Register('r', 1, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='shr.b',
-    dsts=(dst,),
-    srcs=(IR3Source(value), IR3Source(1)),
-  )
+  instruction = IR3Instruction(bitset='shr.b', dsts=(dst,), srcs=(IR3Source(value), IR3Source(1)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(value, 0, 0xfffffff8)
@@ -2241,12 +2200,7 @@ def test_execute_logical_shift_right():
 def test_execute_shift_left():
   dst = IR3Register('r', 0, 2)
   value = IR3Register('r', 1, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='shl.b',
-    dsts=(dst,),
-    srcs=(IR3Source(value), IR3Source(1)),
-  )
+  instruction = IR3Instruction(bitset='shl.b', dsts=(dst,), srcs=(IR3Source(value), IR3Source(1)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(value, 0, 0x80000001)
@@ -2261,12 +2215,7 @@ def test_execute_bitwise_and():
   dst = IR3Register('r', 0, 0)
   left = IR3Register('r', 1, 0)
   right = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='and.b',
-    dsts=(dst,),
-    srcs=(IR3Source(left), IR3Source(right)),
-  )
+  instruction = IR3Instruction(bitset='and.b', dsts=(dst,), srcs=(IR3Source(left), IR3Source(right)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(left, 0, 0xf0f0f0f0)
@@ -2283,12 +2232,7 @@ def test_execute_bitwise_or():
   dst = IR3Register('r', 0, 0)
   left = IR3Register('r', 1, 0)
   right = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='or.b',
-    dsts=(dst,),
-    srcs=(IR3Source(left), IR3Source(right)),
-  )
+  instruction = IR3Instruction(bitset='or.b', dsts=(dst,), srcs=(IR3Source(left), IR3Source(right)))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(left, 0, 0xf0f00000)
@@ -2303,7 +2247,7 @@ def test_execute_bitwise_or():
 
 def test_execute_half_bitwise_xor():
   dst, left, right = IR3Register('hr', 0, 0), IR3Register('hr', 1, 0), IR3Register('hr', 2, 0)
-  instruction = IR3Instruction(2, 'xor.b', (dst,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('xor.b', (dst,), (IR3Source(left), IR3Source(right)))
   state = WaveState(1, RegisterLayout(64))
   state.write_register(left, 0, 0xff00)
   state.write_register(right, 0, 0x0ff0)
@@ -2315,12 +2259,7 @@ def test_execute_half_bitwise_xor():
 def test_execute_bitwise_not():
   dst = IR3Register('r', 0, 0)
   source = IR3Register('r', 1, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='not.b',
-    dsts=(dst,),
-    srcs=(IR3Source(source),),
-  )
+  instruction = IR3Instruction(bitset='not.b', dsts=(dst,), srcs=(IR3Source(source),))
   state = WaveState(2, RegisterLayout(64))
 
   state.write_register(source, 0, 0x00000000)
@@ -2343,12 +2282,8 @@ def test_execute_global_u32_load_store():
   state.write_register(IR3Register('r', 0, 1), 0, base >> 32)
   state.write_register(value, 0, 0x12345678)
 
-  execute_instruction(state, IR3Instruction(
-    category=6, name='stg.u32', dsts=(), srcs=(),
-    memory=MemoryOperands(address, value, 4, 1, 4)))
-  execute_instruction(state, IR3Instruction(
-    category=6, name='ldg.u32', dsts=(dst,), srcs=(),
-    memory=MemoryOperands(address, None, 4, 1, 4)))
+  execute_instruction(state, IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 4, 'SIZE': 1}))
+  execute_instruction(state, IR3Instruction('ldg', (dst,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 4, 'SIZE': 1}))
 
   assert memory[1] == 0x12345678
   assert state.read_register(dst, 0) == 0x12345678
@@ -2365,9 +2300,7 @@ def test_execute_global_u8_load():
     state.write_register(address, fiber, base + fiber)
     state.write_register(IR3Register('r', 0, 1), fiber, (base + fiber) >> 32)
 
-  execute_instruction(state, IR3Instruction(
-    category=6, name='ldg.u8', dsts=(dst,), srcs=(),
-    memory=MemoryOperands(address, None, 0, 1, 1)))
+  execute_instruction(state, IR3Instruction('ldg', (dst,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert [state.read_register(dst, fiber) for fiber in range(2)] == [0xff, 0x80]
   assert checked == [(base, 1), (base + 1, 1)]
@@ -2385,9 +2318,7 @@ def test_inactive_fiber_does_not_check_global_address():
   state.write_register(IR3Register('r', 0, 1), 1, 0xffffffff)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(
-    category=6, name='ldg.u8', dsts=(destination,), srcs=(),
-    memory=MemoryOperands(address, None, 0, 1, 1)))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert state.read_register(destination, 0) == 0x7f
   assert checked == [(base, 1)]
@@ -2403,9 +2334,7 @@ def test_execute_global_u8_store():
     state.write_register(IR3Register('r', 0, 1), fiber, (base + fiber) >> 32)
     state.write_register(value, fiber, byte)
 
-  execute_instruction(state, IR3Instruction(
-    category=6, name='stg.u8', dsts=(), srcs=(),
-    memory=MemoryOperands(address, value, 0, 1, 1)))
+  execute_instruction(state, IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert list(memory) == [0xab, 0xcd]
   assert checked == [(base, 1), (base + 1, 1)]
@@ -2429,8 +2358,7 @@ def test_global_checks_scattered_allocations(mergedregs):
     state.write_register(address, fiber, base & 0xffffffff)
     state.write_register(IR3Register('r', 0, 1), fiber, base >> 32)
 
-  execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 1, 1)))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert [state.read_register(destination, fiber) for fiber in range(2)] == [0x11, 0x22]
   assert checked == [(first_base, 1), (second_base, 1)]
@@ -2454,8 +2382,7 @@ def test_global_bounds_rejects_hole_before_memory_runner(mergedregs):
     state.write_register(destination, fiber, 0x77)
 
   with pytest.raises(ValueError, match='PC 0, fiber 1'):
-    execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
-                                               memory=MemoryOperands(address, None, 0, 1, 1)))
+    execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert checked == [(base, 1), (hole, 1)]
   assert memory[0] == 0x42
@@ -2476,8 +2403,7 @@ def test_global_bounds_ignores_inactive_invalid_lane(mergedregs):
   state.write_register(destination, 1, 0x66)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 1, 1)))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 1}))
 
   assert checked == [(base, 1)]
   assert state.read_register(destination, 0) == 0x7f
@@ -2497,8 +2423,7 @@ def test_global_bounds_rejects_signed_offset_underflow():
   state.write_register(destination, 0, 0x66)
 
   with pytest.raises(ValueError, match='offset=-0x1'):
-    execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
-                                               memory=MemoryOperands(address, None, -1, 1, 1)))
+    execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': -1, 'SIZE': 1}))
 
   # Host arithmetic proves the address invalid before allocation validation.
   assert checked == []
@@ -2519,16 +2444,15 @@ def test_global_bounds_rejects_uint64_tail_overflow(mergedregs):
   state.write_register(destination, 0, 0x66)
 
   with pytest.raises(ValueError, match='PC 0, fiber 0'):
-    execute_instruction(state, IR3Instruction(6, 'ldg.u16', (destination,), (),
-                                               memory=MemoryOperands(address, None, 0, 1, 2)))
+    execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U16, 'OFF': 0, 'SIZE': 1}))
 
   # Host arithmetic proves the address invalid before allocation validation.
   assert checked == []
   assert state.read_register(destination, 0) == 0x66
 
 @pytest.mark.parametrize('mergedregs', [False, True])
-@pytest.mark.parametrize('name', ['stg.f16', 'stg.u16'])
-def test_execute_global_half_memory_preserves_raw_bits_across_register_boundary(mergedregs, name):
+@pytest.mark.parametrize('data_type', [mesa.TYPE_F16, mesa.TYPE_U16])
+def test_execute_global_half_memory_preserves_raw_bits_across_register_boundary(mergedregs, data_type):
   memory = (ctypes.c_uint8 * 8)(*([0xcc] * 8))
   address = IR3Register('r', 0, 3)
   value = IR3Register('hr', 4, 3)
@@ -2542,18 +2466,16 @@ def test_execute_global_half_memory_preserves_raw_bits_across_register_boundary(
   state.write_register(value, 0, 0x8000)       # f16 -0, preserved as bits
   state.write_register(IR3Register('hr', 5, 0), 0, 0x7e01)  # f16 NaN payload, preserved as bits
 
-  operands = MemoryOperands(address, value, -1, 2, 2)
-  execute_instruction(state, IR3Instruction(6, name, (), (), memory=operands))
-  execute_instruction(state, IR3Instruction(6, name.replace('stg', 'ldg'), (destination,), (),
-                                             memory=MemoryOperands(address, None, -1, 2, 2)))
+  execute_instruction(state, IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': data_type, 'OFF': -1, 'SIZE': 2}))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': data_type, 'OFF': -1, 'SIZE': 2}))
 
   assert list(memory) == [0x00, 0x80, 0x01, 0x7e, 0xcc, 0xcc, 0xcc, 0xcc]
   assert state.read_register(destination, 0) == 0x8000
   assert state.read_register(IR3Register('hr', 9, 0), 0) == 0x7e01
   assert checked == [(base - 1, 4), (base - 1, 4)]
 
-@pytest.mark.parametrize('name', ['stg.f16', 'stg.u16'])
-def test_execute_global_half_memory_honors_predication(name):
+@pytest.mark.parametrize('data_type', [mesa.TYPE_F16, mesa.TYPE_U16])
+def test_execute_global_half_memory_honors_predication(data_type):
   memory = (ctypes.c_uint8 * 2)(0xaa, 0xbb)
   address = IR3Register('r', 0, 0)
   value = IR3Register('hr', 1, 0)
@@ -2571,9 +2493,8 @@ def test_execute_global_half_memory_honors_predication(name):
   state.write_register(destination, 1, 0x2222)
   state.active_bits = 0b1
 
-  execute_instruction(state, IR3Instruction(6, name, (), (), memory=MemoryOperands(address, value, 0, 1, 2)))
-  execute_instruction(state, IR3Instruction(6, name.replace('stg', 'ldg'), (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 1, 2)))
+  execute_instruction(state, IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': data_type, 'OFF': 0, 'SIZE': 1}))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': data_type, 'OFF': 0, 'SIZE': 1}))
 
   assert list(memory) == [0x00, 0x80]
   assert [state.read_register(destination, fiber) for fiber in range(2)] == [0x8000, 0x2222]
@@ -2594,11 +2515,8 @@ def test_multi_component_memory_crosses_register_boundary_with_signed_offset(mer
   state.write_register(value, 0, 0x11)
   state.write_register(IR3Register('hr', 5, 0), 0, 0x22)
 
-  operands = MemoryOperands(address=address, value=value, offset=-1, components=2, element_bytes=1)
-  execute_instruction(state, IR3Instruction(6, 'stg.u8', (), (), memory=operands))
-  execute_instruction(state, IR3Instruction(6, 'ldg.u8', (destination,), (),
-                                             memory=MemoryOperands(address=address, value=None, offset=-1,
-                                                                    components=2, element_bytes=1)))
+  execute_instruction(state, IR3Instruction('stg', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U8, 'OFF': -1, 'SIZE': 2}))
+  execute_instruction(state, IR3Instruction('ldg', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': -1, 'SIZE': 2}))
 
   assert list(memory) == [0x11, 0x22, 0]
   assert state.read_register(destination, 0) == 0x11
@@ -2623,10 +2541,8 @@ def test_execute_private_u32_roundtrip_uses_register_address(mergedregs, per_wav
     state.write_register(address, fiber, 5)
     state.write_register(value, fiber, value_bits)
 
-  operands = MemoryOperands(address, value, -1, 1, 4)
-  execute_instruction(state, IR3Instruction(6, 'stp.u32', (), (), memory=operands))
-  execute_instruction(state, IR3Instruction(6, 'ldp.u32', (destination,), (),
-                                             memory=MemoryOperands(address, None, -1, 1, 4)))
+  execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': -1, 'SIZE': 1}))
+  execute_instruction(state, IR3Instruction('ldp', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': -1, 'SIZE': 1}))
 
   assert [state.read_register(destination, fiber) for fiber in range(wave_size)] == list(values)
   selected = (0, 1, 4, wave_size - 1)
@@ -2647,9 +2563,9 @@ def test_private_operations_use_each_waves_backing():
   layout = RegisterLayout(64)
   address, full_value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   half_value = IR3Register('hr', 1, 0)
-  u32_1 = IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, full_value, 0, 1, 4))
-  u32_2 = IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, full_value, 0, 1, 4))
-  u16 = IR3Instruction(6, 'stp.u16', (), (), memory=MemoryOperands(address, half_value, 0, 1, 2))
+  u32_1 = IR3Instruction('stp', (), (IR3Source(address), IR3Source(full_value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
+  u32_2 = IR3Instruction('stp', (), (IR3Source(address), IR3Source(full_value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
+  u16 = IR3Instruction('stp', (), (IR3Source(address), IR3Source(half_value)), fields={'TYPE': mesa.TYPE_U16, 'OFF': 0, 'SIZE': 1})
 
   state1 = WaveState(1, layout, private_memory=private1)
   state1.write_register(address, 0, 0)
@@ -2678,10 +2594,8 @@ def test_execute_private_u16_roundtrip_preserves_raw_half_bits(per_wave):
     state.write_register(address, fiber, 4)
     state.write_register(value, fiber, value_bits)
 
-  operands = MemoryOperands(address, value, 0, 1, 2)
-  execute_instruction(state, IR3Instruction(6, 'stp.u16', (), (), memory=operands))
-  execute_instruction(state, IR3Instruction(6, 'ldp.u16', (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 1, 2)))
+  execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U16, 'OFF': 0, 'SIZE': 1}))
+  execute_instruction(state, IR3Instruction('ldp', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U16, 'OFF': 0, 'SIZE': 1}))
 
   assert [state.read_register(destination, fiber) for fiber in range(2)] == list(values)
 
@@ -2695,9 +2609,8 @@ def test_execute_private_vector_maps_bytes_across_dword_in_per_fiber_layout():
   for component, value_bits in enumerate((0x11, 0x22, 0x33, 0x44)):
     state.write_register(IR3Register('hr', 1, component), 0, value_bits)
 
-  execute_instruction(state, IR3Instruction(6, 'stp.u8', (), (), memory=MemoryOperands(address, value, 0, 4, 1)))
-  execute_instruction(state, IR3Instruction(6, 'ldp.u8', (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 4, 1)))
+  execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 4}))
+  execute_instruction(state, IR3Instruction('ldp', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 4}))
 
   assert list(backing[1:5]) == [0x11, 0x22, 0x33, 0x44]
   assert [state.read_register(IR3Register('hr', 2, component), 0) for component in range(4)] == [0x11, 0x22, 0x33, 0x44]
@@ -2710,7 +2623,7 @@ def test_execute_private_vector_rejects_per_wave_dword_straddle_before_native_ac
   address, value = IR3Register('r', 0, 0), IR3Register('hr', 1, 0)
   state.write_register(address, 0, 1)
   with pytest.raises(NotImplementedError, match='crosses a dword'):
-    execute_instruction(state, IR3Instruction(6, 'stp.u8', (), (), memory=MemoryOperands(address, value, 0, 4, 1)))
+    execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 4}))
   assert list(backing[:8]) == [0xcc] * 8
 
 def test_execute_private_load_reads_address_before_overlapping_vector_writeback():
@@ -2723,8 +2636,7 @@ def test_execute_private_load_reads_address_before_overlapping_vector_writeback(
   destination = IR3Register('hr', 0, 0)
   state.write_register(address, 0, 0)
 
-  execute_instruction(state, IR3Instruction(6, 'ldp.u8', (destination,), (),
-                                             memory=MemoryOperands(address, None, 0, 4, 1)))
+  execute_instruction(state, IR3Instruction('ldp', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U8, 'OFF': 0, 'SIZE': 4}))
 
   assert [state.read_register(IR3Register('hr', 0, component), 0) for component in range(4)] == [0x10, 0x20, 0x30, 0x40]
 
@@ -2740,7 +2652,7 @@ def test_private_memory_wave_slots_and_owner_checks_are_independent():
   for wave, value_bits in zip(waves, (0x11223344, 0xaabbccdd), strict=True):
     wave.write_register(address, 0, 0)
     wave.write_register(value, 0, value_bits)
-    execute_instruction(wave, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
+    execute_instruction(wave, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}))
 
   for wave_id, value_bits in enumerate((0x11223344, 0xaabbccdd)):
     physical = 512 * 4 * wave_id  # fiber 0, logical offset 0, per-fiber layout
@@ -2754,10 +2666,10 @@ def test_private_memory_survives_workgroup_barrier_across_wave_slots(per_wave):
   private = PrivateMemory(ctypes.addressof(backing), per_item, per_sp, per_wave)
   address, value, destination = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('r', 2, 0)
   instructions = [
-    IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)),
-    IR3Instruction(7, 'bar.g', (), ()),
-    IR3Instruction(6, 'ldp.u32', (destination,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('bar', (), (), fields={'G': True}),
+    IR3Instruction('ldp', (destination,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('end', (), ()),
   ]
   waves = []
   for wave_id, value_bits in enumerate((0x11223344, 0xaabbccdd)):
@@ -2784,7 +2696,7 @@ def test_private_memory_owner_is_checked_for_each_instruction():
   address, value = IR3Register('r', 0, 0), IR3Register('r', 1, 0)
   state.write_register(address, 0, 0)
   state.write_register(value, 0, 0x12345678)
-  instruction = IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4))
+  instruction = IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1})
   execute_instruction(state, instruction)
   with pytest.raises(ValueError, match='private owner was freed'):
     execute_instruction(state, instruction)
@@ -2799,12 +2711,12 @@ def test_private_memory_rejects_invalid_backing_and_wave_without_native_access()
     state.write_register(address, fiber, 0)
     state.write_register(value, fiber, 0x12345678)
   state.active_bits = 0b1
-  execute_instruction(state, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
+  execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}))
   assert bytes(backing[:4]) == bytes.fromhex('78563412')
 
   state.active_bits = 0b11
   with pytest.raises(ValueError, match='outside per-SP'):
-    execute_instruction(state, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
+    execute_instruction(state, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}))
   assert bytes(backing[4:]) == bytes.fromhex('cccccccc')
   with pytest.raises(ValueError, match='private memory wave'):
     WaveState(1, RegisterLayout(64), private_memory=private, wave_id=16)
@@ -2812,19 +2724,14 @@ def test_private_memory_rejects_invalid_backing_and_wave_without_native_access()
   def unexpected_owner_check(_start, _size): raise AssertionError('inactive private instruction checked owner')
   inactive = WaveState(1, RegisterLayout(64), check_range=unexpected_owner_check, private_memory=private)
   inactive.active_bits = 0
-  execute_instruction(inactive, IR3Instruction(6, 'stp.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)))
+  execute_instruction(inactive, IR3Instruction('stp', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0,
+    'SIZE': 1}))
 
 def test_execute_repeat_advances_selected_registers():
   dst = IR3Register('r', 0, 3)
   advancing = IR3Register('r', 2, 3)
   fixed = IR3Register('r', 4, 0)
-  instruction = IR3Instruction(
-    category=2,
-    name='add.f',
-    dsts=(dst,),
-    srcs=(IR3Source(advancing, repeat=True), IR3Source(fixed)),
-    repeat=1,
-  )
+  instruction = IR3Instruction(bitset='add.f', dsts=(dst,), srcs=(IR3Source(advancing, repeat=True), IR3Source(fixed)), fields={'REPEAT': 1})
   state = WaveState(1, RegisterLayout(64))
 
   state.write_register(advancing, 0, f32_bits(1.0))
@@ -2840,11 +2747,11 @@ def test_workgroup_barrier_shares_local_memory(mergedregs):
   predicate = IR3Register('p', 0, 0)
   address, value, result = IR3Register('r', 0, 0), IR3Register('r', 1, 0), IR3Register('r', 2, 0)
   instructions = [
-    IR3Instruction(0, 'brao', (), (IR3Source(predicate), IR3Source(predicate), IR3Source(2))),
-    IR3Instruction(6, 'stl.u32', (), (), memory=MemoryOperands(address, value, 0, 1, 4)),
-    IR3Instruction(7, 'bar.g', (), ()),
-    IR3Instruction(6, 'ldl.u32', (result,), (), memory=MemoryOperands(address, None, 0, 1, 4)),
-    IR3Instruction(0, 'end', (), ()),
+    IR3Instruction('brao', (), (IR3Source(predicate), IR3Source(predicate), IR3Source(2))),
+    IR3Instruction('stl', (), (IR3Source(address), IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('bar', (), (), fields={'G': True}),
+    IR3Instruction('ldl', (result,), (IR3Source(address),), fields={'TYPE': mesa.TYPE_U32, 'OFF': 0, 'SIZE': 1}),
+    IR3Instruction('end', (), ()),
   ]
   layout = RegisterLayout(64, mergedregs=mergedregs)
   producer, consumer = WaveState(1, layout), WaveState(1, layout)
@@ -3082,7 +2989,7 @@ def test_inactive_fiber_cannot_write_register():
   dst = IR3Register('r', 0, 0)
   left = IR3Register('r', 1, 0)
   right = IR3Register('r', 2, 0)
-  instruction = IR3Instruction(2, 'add.u', (dst,), (IR3Source(left), IR3Source(right)))
+  instruction = IR3Instruction('add.u', (dst,), (IR3Source(left), IR3Source(right)))
   wave = WaveState(2, RegisterLayout(64))
 
   wave.write_register(dst, 0, 100)
@@ -3111,8 +3018,8 @@ def test_private_fault_prevents_all_lane_effects(per_wave, load, invalid_offset)
   wave.write_register(address, 0, -immediate)
   wave.write_register(address, 1, invalid_offset - immediate)
   for fiber in range(2): wave.write_register(value, fiber, 0x12345678)
-  instruction = IR3Instruction(6, 'ldp.u32' if load else 'stp.u32', (value,) if load else (), (),
-                               memory=MemoryOperands(address, None if load else value, immediate, 1, 4))
+  instruction = IR3Instruction('ldp' if load else 'stp', (value,) if load else (), (IR3Source(address),) if load else (IR3Source(address),
+    IR3Source(value)), fields={'TYPE': mesa.TYPE_U32, 'OFF': immediate, 'SIZE': 1})
   with pytest.raises(ValueError, match='outside per-item'):
     execute_instruction(wave, instruction)
   assert bytes(backing) == bytes([0xcc]) * len(backing)

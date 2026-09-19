@@ -189,9 +189,19 @@ def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, d
       operands = move[2].split(',')
       # An invocation index, relative literal, or other extra operand needs its own semantics.
       if not all(re.fullmatch(r'\s*(?:\{\w+\})*\{(?:SRC|DST)\d*\}\s*', operand) for operand in operands): continue
-      sources = tuple(re.findall(r'\{(SRC\d*)\}', move[2]))
-      destinations = tuple(re.findall(r'\{(DST\d*)\}', move[2]))
-      if not sources or not destinations: continue
+      # Display identifies the supported notation and mnemonic, not operand roles or order.
+      # Mesa's encoder maps fields to srcs/dsts; descendants override their parents' maps.
+      maps = {field: expression for ancestor in reversed(lineage) if getattr(ancestor, 'encode', None) is not None
+              for field, expression in ancestor.encode.maps.items()}
+      roles: dict[str, dict[int, str]] = {'srcs': {}, 'dsts': {}}
+      for field, expression in maps.items():
+        if field not in record['fields'] or (role := re.fullmatch(r'src->(srcs|dsts)\[(\d+)\]', expression)) is None: continue
+        index = int(role[2])
+        if index in roles[role[1]]: raise ValueError(f'ambiguous {name} {role[1]}[{index}] mapping')
+        roles[role[1]][index] = field
+      for role_name, fields in roles.items():
+        if not fields or sorted(fields) != list(range(len(fields))): raise ValueError(f'incomplete {name} {role_name} mappings')
+      sources, destinations = (tuple(fields[index] for index in sorted(fields)) for fields in roles.values())
       count = max(len(sources), len(destinations))
       # Cat1 parallel moves fill a single encoded register operand consecutively.
       groups = tuple(tuple((names[index if len(names) > 1 else 0], index if len(names) == 1 else 0)
@@ -208,6 +218,7 @@ def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, d
       variants = ', '.join(f'({"None" if condition is None else "lambda f: " + condition}, {mnemonic!r})'
                            for condition, mnemonic in (*names, (None, move[1])))
       record['names'] = f'({variants},)'
+    # The XML has no structured memory-space attribute; g/l/p[...] is its address-space notation.
     operands = display.split(',')
     if len(operands) != 3 or operands[-1].strip() != '{SIZE}': continue
     for index, operand in enumerate(operands[:2]):
@@ -247,7 +258,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
 
   def flatten(name, offset=0, pattern=(0, 0), modifiers=(0, 0, 0), condition=None, assertion=None):
     if name in children:
-      return [operand for child in sorted(children[name]) for operand in flatten(child, offset, pattern, modifiers, condition, assertion)]
+      return [encoding for child in sorted(children[name]) for encoding in flatten(child, offset, pattern, modifiers, condition, assertion)]
     bitset = selected[name]
     fields = defaults(bitset)
     fixed = bitset.get_pattern()
@@ -261,7 +272,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
     if raw_immediate: overrides = []
     if any(not re.fullmatch(r'[A-Za-z_]\w*', isa.expressions[case.expr].expr.strip()) for case in overrides): return []
     cases = overrides + [next((case for case in bitset.cases if case.expr is None), None)]
-    operands = []
+    alternatives = []
     for case in cases:
       case_fields, selector, check = fields, condition, assertion
       if overrides:
@@ -283,7 +294,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
       nested = [field for field in physical.values() if field.type in selected]
       if len(nested) == 1:
         field, = nested
-        operands.extend(flatten(field.type, offset + field.low, pattern, (absolute, negate, last), selector, check))
+        alternatives.extend(flatten(field.type, offset + field.low, pattern, (absolute, negate, last), selector, check))
         continue
       component = (0, 0)
       half = None
@@ -309,22 +320,23 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
         fixed_mask, fixed_value = _pattern(selected[check])
         assert_mask, assert_value = _assertions(selected[check], selected)
         assertion = (fixed_mask | assert_mask, fixed_value & ~assert_mask | assert_value)
-      operands.append(dict(pattern=pattern, condition=selector, kind=kind, value=value, component=component,
-                           half=half, absolute=absolute, negate=negate, last=last, assertion=assertion))
-    return operands
+      alternatives.append(dict(pattern=pattern, condition=selector, kind=kind, value=value, component=component,
+                               half=half, absolute=absolute, negate=negate, last=last, assertion=assertion))
+    return alternatives
 
   for name, record in records.items():
     sources = []
     for key, field in sorted(declarations[name].items()):
       if not re.fullmatch(r'SRC\d*', key) or field is None or field.type not in selected: continue
       bitset = selected[field.type]
-      operands = ['Operand(' + ', '.join(f'{key}='
-                                         f'{_render_pattern(value) if key in ("pattern", "assertion") else repr(value)}'
-                                         for key, value in operand.items()) + ')' for operand in flatten(field.type)]
+      alternatives = ['OperandEncoding(' + ', '.join(f'{key}='
+                                                    f'{_render_pattern(value) if key in ("pattern", "assertion") else repr(value)}'
+                                                    for key, value in encoding.items()) + ')' for encoding in flatten(field.type)]
       repeat = key + '_R' if key + '_R' in declarations[name] else None
       negate = key + '_NEG' if key + '_NEG' in declarations[name] else None
-      sources += [f'      Source(field={key!r}, bits={bitset.get_size()}, pattern={_render_pattern(_pattern(bitset), bitset)},',
-                  f'        repeat={repeat!r}, negate={negate!r}, operands=(', *[f'          {operand},' for operand in operands], '        )),']
+      sources += [f'      SourceField(field={key!r}, bits={bitset.get_size()}, pattern={_render_pattern(_pattern(bitset), bitset)},',
+                  f'        repeat={repeat!r}, negate={negate!r}, alternatives=(',
+                  *[f'          {encoding},' for encoding in alternatives], '        )),']
     if sources: record['sources'] = '(\n' + '\n'.join(sources) + '\n    )'
   special = {}
   if '#reg-gpr' in selected:
@@ -425,7 +437,7 @@ def render(isa: Any) -> dict[str, str]:
 # ruff: noqa: E501
 # Mesa {MESA_COMMIT}; A{GPU_ID}. Instruction and field names are verbatim from XML.
 """
-  type_import = 'from test.mockgpu.qcom.ir3_types import FixedBitField, Instruction, Operand, Source'
+  type_import = 'from test.mockgpu.qcom.ir3_types import FixedBitField, InstructionDescription, OperandEncoding, SourceField'
   bitset_lines = [header,
     '# Bitset identifiers are uppercase XML names without the leading #, with punctuation replaced by underscores.',
     '# Fields: (bit position or derived expression, width, XML type).',
@@ -449,9 +461,9 @@ def render(isa: Any) -> dict[str, str]:
               if key == 'fields' or key != 'pattern' and all(instructions[name].get(key) == value for name in names)}
     for name in names:
       constructors[name], defaults[name] = symbol, common
-    bitset_lines += ['', f'# XML: {parent}', f'{symbol} = functools.partial(Instruction,', *_arguments(common, indent=2), ')']
+    bitset_lines += ['', f'# XML: {parent}', f'{symbol} = functools.partial(InstructionDescription,', *_arguments(common, indent=2), ')']
   lines = [header, 'from test.mockgpu.qcom import ir3_bitsets as bitsets', type_import,
-           '', 'INSTRUCTIONS: dict[str, Instruction] = {']
+           '', 'INSTRUCTIONS: dict[str, InstructionDescription] = {']
   for name, instruction in sorted(instructions.items()):
     symbol, common = f'bitsets.{constructors[name]}', defaults[name]
     overrides = {key: value for key, value in instruction.items() if common.get(key) != value}
