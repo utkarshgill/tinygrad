@@ -90,6 +90,11 @@ def prepare_test_op(low, high, shps, vals, forward_only=False):
   return ts, tst
 
 class TestOps(unittest.TestCase):
+  def test_nested_shrink(self):
+    a = Tensor.arange(32).reshape(4, 8).contiguous().realize()
+    out = a.shrink(((1, 4), (1, 7))).shrink(((1, 3), (2, 5)))
+    self.assertEqual(out.shape, (2, 3))
+    self.assertEqual(out.tolist(), [[19, 20, 21], [27, 28, 29]])
 
   def helper_test_exception(self, shps, torch_fxn, tinygrad_fxn=None, expected=None, forward_only=False, exact=False, vals=None, low=-1.5, high=1.5):
     if DEV.interface.startswith("MOCK") and Device.DEFAULT == "NV": self.skipTest('helper_test_exception fails in CI CUDA')
@@ -291,6 +296,11 @@ class TestOps(unittest.TestCase):
     with self.assertRaises(OverflowError): Tensor.arange(-129, 128, dtype=dtypes.int8)      # start=-129 overflows
     with self.assertRaises(OverflowError): Tensor.arange(128, 0, -1, dtype=dtypes.int8)     # start=128 overflows
     with self.assertRaises(OverflowError): Tensor.arange(127, -130, -1, dtype=dtypes.int8)  # last=-129 overflows
+
+  def test_arange_low_precision_dtype(self):
+    for dt in (*dtypes.fp8s, dtypes.half, dtypes.bfloat16):
+      for args in ((0, 10, 3), (0, 200, 1), (5.5, 175.5, 2.5)):
+        self.assertEqual(Tensor.arange(*args, dtype=dt).float().tolist(), Tensor.arange(*args).cast(dt).float().tolist())
 
   def test_arange_big(self):
     helper_test_op([], lambda: torch.arange(256, dtype=torch.int32), lambda: Tensor.arange(256), forward_only=True)
