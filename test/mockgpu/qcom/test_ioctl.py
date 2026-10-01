@@ -14,13 +14,15 @@ def run_mock(source: str, tmp_path: Path, hcq_runtime: str):
   assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('cache_before_open', [False, True])
-def test_native_ioctl_preserves_runtime_and_executes_jit_inputs(tmp_path, hcq_runtime, cache_before_open):
+@pytest.mark.parametrize('call_before_open', [False, True])
+def test_native_ioctl_preserves_runtime_and_executes_jit_inputs(tmp_path, hcq_runtime, call_before_open):
   run_mock('''
     import ctypes, gc, os
     from tinygrad import Device, Tensor, TinyJit, dtypes
     from tinygrad.runtime.ops_qcom import QCOMComputeQueue, QCOMDevice
-    from tinygrad.runtime.support.hcq2 import HCQ_RUNTIME_DEV, cfunc_buf
+    from tinygrad.runtime.support.hcq2 import HCQ_RUNTIME_DEV, ccall
+    from tinygrad.runtime.support.c import DLL
+    from tinygrad.runtime.support.elf import link_sym
     from tinygrad.runtime.ops_cpu import CPUProgram
     from tinygrad.runtime.ops_python import PythonProgram
     from tinygrad.runtime.autogen import kgsl, libc
@@ -30,14 +32,17 @@ def test_native_ioctl_preserves_runtime_and_executes_jit_inputs(tmp_path, hcq_ru
     original_submit, original_encode, original_lower = QCOMComputeQueue.submit, QCOMDevice.pm_encode, QCOMDevice.pm_lower
     original_cpu_call, original_ioctl = CPUProgram.__call__, libc.dll.ioctl
     original_python_call = PythonProgram.__call__
-    cached_ioctl = cfunc_buf('libc', 'ioctl') if CACHE_BEFORE_OPEN else None
+    early_call = ccall(libc.dll.ioctl, 0, 0, 0) if CALL_BEFORE_OPEN else None
     device = Device['QCOM']
-    if cached_ioctl is not None:
-      # A caller retaining the pre-open buffer must reach the mock after installation.
+    if early_call is not None:
+      # A graph built before open names the symbol; linking after open finds the mock.
+      assert early_call.body.arg.name == 'ioctl'
+      address = link_sym(early_call.body.arg.name, list(DLL._loaded_.values()))
+      assert address == ctypes.cast(_ioctl_callback, ctypes.c_void_p).value
       info = kgsl.struct_kgsl_devinfo()
       request = kgsl.struct_kgsl_device_getproperty(type=kgsl.KGSL_PROP_DEVICE_INFO,
         value=ctypes.addressof(info), sizebytes=ctypes.sizeof(info))
-      call = type(_ioctl_callback)(cached_ioctl.host.view(fmt='Q')[0])
+      call = type(_ioctl_callback)(address)
       assert call(device.fd.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_GETPROPERTY), ctypes.addressof(request)) == 0
       assert info.chip_id == 0x06030000
     driver = tracked_fds[device.fd.fd].driver
@@ -77,7 +82,7 @@ def test_native_ioctl_preserves_runtime_and_executes_jit_inputs(tmp_path, hcq_ru
     assert PythonProgram.__call__ is original_python_call
     timeline = device.timeline.host.view(fmt='Q')
     assert timeline[0] == timeline[1] > 0
-  '''.replace('CACHE_BEFORE_OPEN', repr(cache_before_open)), tmp_path, hcq_runtime)
+  '''.replace('CALL_BEFORE_OPEN', repr(call_before_open)), tmp_path, hcq_runtime)
 
 
 def test_native_ioctl_batched_and_interleaved_jit_requests(tmp_path, hcq_runtime):

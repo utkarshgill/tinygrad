@@ -649,15 +649,15 @@ def test_private_memory_rejects_incomplete_configuration(param, size, expected):
 def test_compute_queue_emits_constant_and_private_memory_state(per_wave, mergedregs, constlen, monkeypatch):
   from tinygrad import dtypes
   from tinygrad.runtime import ops_qcom
-  from tinygrad.runtime.support.hcq2 import EncodeCtx
+  from tinygrad.runtime.support.hcq2 import make_submit
   from tinygrad.uop.ops import Ops, ProgramInfo, UOp
 
   # Encode symbolic addresses on CPU; this unit test neither allocates nor launches on QCOM.
   devs = ('CPU',)
   program = UOp(Ops.PROGRAM, arg=ProgramInfo())
   call = program.call()
-  submit = UOp.custom_function('submit_qcom_compute', UOp(Ops.LINEAR, src=(call,), arg=(devs, 'COMPUTE')))
-  queue: Any = QCOMComputeQueue(EncodeCtx(devs), submit)
+  submit = make_submit(call, devs=devs, queue='COMPUTE', fn='submit_qcom_compute')
+  queue: Any = QCOMComputeQueue(submit)
   emitted = []
   queue.cmd = lambda opcode, *values: emitted.append(('cmd', opcode, values))
   queue.reg = lambda register, *values: emitted.append(('reg', register, values))

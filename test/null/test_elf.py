@@ -8,15 +8,18 @@ from tinygrad.runtime.support.c import DLL
 class TestElfLoader(unittest.TestCase):
   def test_arm64_trampoline_alignment(self):
     target = 1 << 40
-    for tail_size in range(8):
-      with self.subTest(tail_size=tail_size):
-        image = struct.pack('<I', 0x94000000) + bytes(tail_size)
-        with patch('tinygrad.runtime.support.elf.elf_loader', return_value=(image, [], [(0, target, libc.R_AARCH64_CALL26, 0)])):
-          loaded = jit_loader(b'')
-        trampoline = (struct.unpack_from('<I', loaded)[0] & 0x3ffffff) * 4
-        self.assertEqual(trampoline % 8, 0)
-        self.assertGreaterEqual(trampoline, len(image))
-        self.assertEqual(struct.unpack_from('<IIQ', loaded, trampoline), (0x58000051, 0xD61F0220, target))
+    for relocation, opcode in ((libc.R_AARCH64_CALL26, 0x94000000), (libc.R_AARCH64_JUMP26, 0x14000000)):
+      for tail_size in range(8):
+        with self.subTest(relocation=relocation, tail_size=tail_size):
+          image = struct.pack('<I', opcode) + bytes(tail_size)
+          with patch('tinygrad.runtime.support.elf.elf_loader', return_value=(image, [], [(0, target, relocation, 0)])):
+            loaded = jit_loader(b'')
+          instruction, = struct.unpack_from('<I', loaded)
+          trampoline = (instruction & 0x3ffffff) * 4
+          self.assertEqual(instruction & ~0x3ffffff, opcode)
+          self.assertEqual(trampoline % 8, 0)
+          self.assertGreaterEqual(trampoline, len(image))
+          self.assertEqual(struct.unpack_from('<IIQ', loaded, trampoline), (0x58000051, 0xD61F0220, target))
 
   def test_load_clang_jit_strtab(self):
     src = '''

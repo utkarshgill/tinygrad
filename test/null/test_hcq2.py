@@ -1,17 +1,19 @@
-import unittest, ctypes, threading
+import unittest
 from typing import cast
+from types import SimpleNamespace
 from collections import defaultdict
 from unittest.mock import patch
 from tinygrad import Device, Tensor, TinyJit, dtypes
 from tinygrad.device import Buffer, Compiled, ProfileGraphEvent
 from tinygrad.helpers import Context, unwrap, to_tuple
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
-from tinygrad.engine.realize import compile_linear, link_linear, lower_and_compile, run_linear, get_call_arg_uops
-from tinygrad.renderer.cstyle import CStyleLanguage
-from tinygrad.runtime.autogen import libc
-from tinygrad.runtime.support.c import init_c_struct_t
+from tinygrad.engine.realize import compile_linear, link_linear, get_call_arg_uops, lower_and_compile, run_linear
 import tinygrad.runtime.support.hcq2 as hcq2
 from tinygrad.runtime.support.hcq2 import HCQInfo
+
+def lower_hcq(*body:UOp) -> UOp: # a sink of the body through hcq2's lower and the host rules, as a one call linear
+  call = UOp.sink(*body, arg=KernelInfo("test"), tag=1).call(aux=HCQInfo(("CPU",)))
+  return hcq2.runtime_rewrites(UOp(Ops.LINEAR, src=(unwrap(hcq2.lower_call(call)),)))
 
 def chain(x:Tensor, n:int) -> Tensor:
   for _ in range(n): x = (x + 1).contiguous()
@@ -28,13 +30,8 @@ def compiled_chain(n:int, jit=False, device="NULL") -> tuple[Tensor, UOp, list[U
   out = chain(x, n)
   return out, compile_linear(out.schedule_linear(), input_uops=inputs, cache=True), inputs
 
-def cpu_buf(size:int=1, dtype=dtypes.uint8, **kwargs) -> UOp: return UOp.placeholder((size,), dtype, device="CPU", **kwargs)
-
-def lower_hcq(body:UOp) -> UOp:
-  return unwrap(hcq2.lower_call(UOp.sink(body, arg=KernelInfo("test")).call(aux=hcq2.HCQInfo(("CPU",)))))
-
 # NULL never runs a batch, so the scheduler is tested on the commands it hands each queue, run by a small executor with symbolic
-# signals and timelines. the fence, the link and the ffi are tested by running them on CPU.
+# signals and timelines. the fence and the ffi are tested by running them on CPU, see test/runtime/test_hcq2.py.
 
 def scheduled(*ts:Tensor, **kwargs) -> list[UOp]:
   batches, orig = list[UOp](), hcq2.sched_batches
@@ -46,7 +43,7 @@ def scheduled(*ts:Tensor, **kwargs) -> list[UOp]:
   return batches
 
 def queues(batch:UOp) -> dict[tuple[str, str], list[UOp]]:
-  return {(lin.arg[0][0], lin.arg[1]): list(lin.src) for lin in (s.without_after.src[0] for s in batch.body.src)}
+  return {(lin.arg[0][0], lin.arg[1]): list(lin.src) for lin in (s.src[1].without_after for s in batch.body.src)}
 def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL]
 def devices_of(call:UOp) -> set[str]: return {to_tuple(a.device)[0] for a in get_call_arg_uops(call)}
 
@@ -84,10 +81,20 @@ def rotations(batch:UOp) -> list[list]: return [(qs:=list(queues(batch)))[i:] + 
 def orders(batch:UOp) -> set[tuple[int, ...]]: return {tuple(x for x in run(batch, prio=p)[0] if isinstance(x, int)) for p in rotations(batch)}
 
 class TestHCQ2Deps(unittest.TestCase):
+  def test_buffer_views(self):
+    b = Buffer("NULL", 16, dtypes.uint8)
+    for write in ([], [0]):
+      tracker = hcq2.DepsTracker()
+      tracker.access_resources([b], write, 0)
+      self.assertEqual(tracker.access_resources([b.view(4, dtypes.uint16, 4)], [0], 1), [0])
+      self.assertEqual(tracker.access_resources([b.view(4, dtypes.uint8, 0)], [0], 2), [0])
+      self.assertEqual(tracker.access_resources([b.view(4, dtypes.uint8, 12)], [0], 3), [0])
+      self.assertEqual(tracker.access_resources([b.view(8, dtypes.uint8, 4)], [], 4), [1])
+
   def test_dependencies_through_selected_slices(self):
     b = UOp.param(0, dtypes.float32, 64, device=("NULL", "NULL:1"))
     for view in [b.mselect(0).shrink(((8, 16),)), b.shrink(((8, 16),)).mselect(0), b.shrink(((4, 32),)).mselect(0).shrink(((4, 12),))]:
-      tracker = hcq2.HCQDepsTracker()
+      tracker = hcq2.DepsTracker()
       tracker.access_resources([view], [0], 0)
       self.assertEqual(tracker.access_resources([b.mselect(1)], [], 1), [])
       self.assertEqual(tracker.access_resources([b.mselect(0).shrink(((16, 24),))], [], 2), [])
@@ -96,7 +103,7 @@ class TestHCQ2Deps(unittest.TestCase):
   def test_disjoint_write_preserves_dependencies(self):
     b = UOp.param(0, dtypes.uint8, 16, device="NULL")
     for write in ([], [0]):
-      tracker = hcq2.HCQDepsTracker()
+      tracker = hcq2.DepsTracker()
       tracker.access_resources([b.shrink(((0, 4),))], write, 0)
       self.assertEqual(tracker.access_resources([b.shrink(((4, 8),))], [0], 1), [])
       self.assertEqual(tracker.access_resources([b.shrink(((0, 4),))], [0], 2), [0])
@@ -104,12 +111,28 @@ class TestHCQ2Deps(unittest.TestCase):
   def test_partial_write_preserves_dependencies(self):
     b = UOp.param(0, dtypes.uint8, 16, device="NULL")
     for write in ([], [0]):
-      tracker = hcq2.HCQDepsTracker()
+      tracker = hcq2.DepsTracker()
       tracker.access_resources([b], write, 0)
       self.assertEqual(tracker.access_resources([b.shrink(((4, 12),))], [0], 1), [0])
       self.assertEqual(tracker.access_resources([b.shrink(((0, 4),))], [0], 2), [0])
       self.assertEqual(tracker.access_resources([b.shrink(((12, 16),))], [0], 3), [0])
       self.assertEqual(tracker.access_resources([b.shrink(((4, 12),))], [], 4), [1])
+
+  def test_write_waits_for_all_readers(self):
+    b = UOp.param(0, dtypes.uint8, 16, device="NULL")
+    tracker = hcq2.DepsTracker()
+    self.assertEqual(tracker.access_resources([b], [], 0), [])
+    self.assertEqual(tracker.access_resources([b], [], 1), [])
+    self.assertEqual(tracker.access_resources([b], [0], 2), [0, 1])
+    self.assertEqual(tracker.access_resources([b], [], 3), [2])
+
+  def test_aliases_do_not_wait_on_themselves(self):
+    b = UOp.param(0, dtypes.uint8, 16, device="NULL")
+    for write in ([0], [1], [0, 1]):
+      tracker = hcq2.DepsTracker()
+      tracker.access_resources([b], [0], 0)
+      self.assertEqual(tracker.access_resources([b, b.shrink(((4, 12),))], write, 1), [0])
+      self.assertEqual(tracker.access_resources([b.shrink(((4, 12),))], [0], 2), [1])
 
 class TestHCQ2Schedule(unittest.TestCase):
   def setUp(self):
@@ -151,7 +174,7 @@ class TestHCQ2Schedule(unittest.TestCase):
     self.assertEqual(orders(b), {(0, 1)})
 
   def test_a_host_kernel_splits_the_batch(self):
-    self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("CPU") + 2).contiguous().to("NULL") + 3)), 2)
+    self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)
 
   def test_batches_of_real_workloads_are_well_formed(self):
     t = Tensor.ones(6).contiguous().realize().shard(("NULL", "NULL:1", "NULL:2"), axis=0)
@@ -178,32 +201,6 @@ class TestHCQ2Profile(unittest.TestCase):
                           lambda buf: buf.getaddr(Device["NULL"].host) if hcq2.unwrap_view(buf)[0].tag == "slots" else None)])
     with patch.object(Device["NULL"], "pm_lower", pm): self.test_profiling_reports_a_range_per_kernel(n=3)
 
-class TestHCQ2Fence(unittest.TestCase):
-  def setUp(self):
-    self.enterContext(Context(HCQ_RUNTIME_DEV="CPU"))
-    self.tl = Device["CPU"].timeline.host.view(fmt='Q')
-    self.addCleanup(lambda: self.tl.__setitem__(0, self.tl[1]))
-
-  def test_a_schedule_waits_for_its_previous_run(self):
-    slots = UOp.placeholder((4,), dtypes.uint64, device=("CPU",), volatile=True, tag="slots")
-    program = lower_and_compile(UOp(Ops.LINEAR, src=(lower_hcq(UOp.custom_function("hcq_fence", slots[0:2], slots[2:4])),)))
-    linked = hcq2.hcq_link(program, allow_cache=False)
-    (i,) = [i for i, p in enumerate(program.src[0].without_after.src[1:]) if p.arg.name == "slots"]
-    slots_mv = linked.src[0].without_after.src[1 + i].buffer.host.view(fmt='Q')
-    slots_mv[2], base = 7, self.tl[1]
-
-    run_linear(linked, jit=True)
-    self.assertEqual((self.tl[1], slots_mv[0], slots_mv[2]), (base + 1, base + 1, 0), "the run is announced, recorded, the signal re-armed")
-
-    t = threading.Thread(target=run_linear, args=(linked,), kwargs={"jit": True}, daemon=True)
-    t.start()
-    t.join(0.2)
-    self.assertTrue(t.is_alive(), "the second run must wait for the first to finish")
-    self.tl[0] = base + 1
-    t.join(5)
-    self.assertFalse(t.is_alive())
-    self.assertEqual(self.tl[1], base + 2)
-
 class TestHCQ2Link(unittest.TestCase):
   def setUp(self): self.enterContext(Context(DEV="NULL"))
 
@@ -219,38 +216,18 @@ class TestHCQ2Link(unittest.TestCase):
 
   def test_eager_templates_compile_once(self): self.assertIs(compiled_chain(3)[1], compiled_chain(3)[1])
 
-@unittest.skipUnless(isinstance(Device["CPU"].renderer, CStyleLanguage), "CALL is rendered in C style only")
-class TestHCQ2FFI(unittest.TestCase):
-  @staticmethod
-  def _run(body:UOp) -> list[Buffer]:
-    linear = hcq2.hcq_link(lower_and_compile(UOp(Ops.LINEAR, src=(lower_hcq(body),))), allow_cache=False)
-    run_linear(linear, jit=True)
-    return [u.buffer for u in linear.src[0].without_after.src[1:] if u.op is Ops.BUFFER]
-
-  def test_ffi_ccall(self):
-    with Context(HCQ_RUNTIME_DEV="CPU"):
-      out = cpu_buf(dtype=dtypes.int32, slot=1, volatile=True, tag="ffi_result")
-      bufs = self._run(out.index(0).store(hcq2.ccall(libc.dll.ffs, 0x10)))
-    self.assertEqual(next(b for b in bufs if b.dtype is dtypes.int).host.view(fmt='i')[0], 5)
-
-  def test_ffi_cstruct(self):
-    struct_t = init_c_struct_t(16, (("u8", ctypes.c_uint8, 0), ("u16", ctypes.c_uint16, 2),
-                                  ("u32", ctypes.c_uint32, 4), ("u64", ctypes.c_uint64, 8)))
-    cpu_buf() # reserve slot zero for device-owned placeholders
-    with Context(HCQ_RUNTIME_DEV="CPU"):
-      s = hcq2.cstruct(struct_t, u8=0x12, u16=UOp.const(0x3456, dtypes.uint16), u32=0x789ABCDE, u64=0xFEDCBA9876543210)
-      bufs = self._run(s.index(0).load())
-    got = struct_t.from_buffer_copy(bytes(next(b for b in bufs if b.nbytes == ctypes.sizeof(struct_t)).host.view(fmt='B')))
-    self.assertEqual((got.u8, got.u16, got.u32, got.u64), (0x12, 0x3456, 0x789ABCDE, 0xFEDCBA9876543210))
-
-  def test_nested_cstruct_patches(self):
-    with Context(HCQ_RUNTIME_DEV="CPU"):
-      inner = hcq2.cstruct(init_c_struct_t(8, (("pad", ctypes.c_uint32, 0), ("value", ctypes.c_uint32, 4))), value=42)
-      outer = hcq2.cstruct(init_c_struct_t(8, (("ptr", ctypes.c_uint64, 0),)), ptr=inner[4:8].getaddr("CPU"))
-      out = cpu_buf(dtype=dtypes.uint32, tag="result")
-      copied = hcq2.ccall(libc.memcpy, out.index(0), outer.bitcast(dtypes.uint64).index(0).load(), 4)
-      bufs = self._run(out.after(copied).index(0).load())
-    self.assertEqual(next(b for b in bufs if b.dtype is dtypes.uint32).host.view(fmt='I')[0], 42)
+  def test_repeated_word_loops(self): # for (i..10) cmdbuf[off[i]] = var
+    var, offs = UOp.placeholder((1,), dtypes.uint32, device="CPU", volatile=True, tag="var"), [4 * i * i for i in range(10)]
+    var = hcq2.patch(var, [], bytes(4)) # initialize at link: the allocator may return a reused buffer
+    hq = SimpleNamespace(blob=bytearray(offs[-1] + 4), patches=[(o, var.index(0).load()) for o in offs], devs=("CPU",), queue="COPY:0", deps=())
+    lowered = lower_hcq(var.after(hcq2.bufferize_cmdbuf(hq, "cmdbuf", "CPU")).index(0).store(var.index(0).load() + 1))
+    self.assertEqual(len([u for u in lowered.src[0].without_after.src[0].toposort() if u.op is Ops.RANGE]), 1)
+    linked = hcq2.hcq_link(lower_and_compile(lowered), allow_cache=False)
+    args = zip(lowered.src[0].without_after.src[1:], linked.src[0].without_after.src[1:])
+    cmdbuf = next(b.buffer for p, b in args if p.without_after.tag == "cmdbuf_copy_0")
+    for step in range(3):
+      run_linear(linked, jit=True)
+      self.assertEqual([cmdbuf.host.view(fmt="I")[o // 4] for o in offs], [step] * 10)
 
 if __name__ == "__main__":
   unittest.main()

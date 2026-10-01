@@ -147,9 +147,8 @@ def _ioctl_callback(fd: int, request: int, argp: int) -> int:
   ctypes.set_errno(errno.EIO)
   return -1
 
-# ccall resolves symbols by module and name, using the unchanged libc ioctl ABI.
+# HCQ links C calls by symbol name, using the unchanged libc ioctl ABI.
 setattr(_ioctl_callback, '__name__', 'ioctl')
-_ioctl_callback.__module__ = _native_ioctl.__module__
 
 class QCOMDriver(VirtDriver):
   def __init__(self):
@@ -178,10 +177,7 @@ class QCOMDriver(VirtDriver):
 
   def open(self, name, flags, mode, virtfile):
     if any(t.interface == 'MOCK' and t.device == 'QCOM' for t in DEV.value):
-      from tinygrad.runtime.support.hcq2 import cfunc_buf
       setattr(libc.dll, 'ioctl', _ioctl_callback)
-      # Already-linked HCQ callers may hold this same cached buffer.
-      cfunc_buf('libc', 'ioctl').host.view(fmt='Q')[0] = typing.cast(int, ctypes.cast(_ioctl_callback, ctypes.c_void_p).value)
     fd = self.next_fd
     self.next_fd += 1
     return virtfile.fdcls(fd)
