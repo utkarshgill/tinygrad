@@ -1,12 +1,16 @@
 import functools, struct
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from tinygrad.runtime.autogen import mesa
 from test.mockgpu.qcom import ir3_raw as raw, ir3_constants as constants
-from test.mockgpu.qcom.ir3_types import Source
+from test.mockgpu.qcom.ir3_types import SourceField
 
 CONTROL_CATEGORY = 0
-_MOVES = {name: instruction for instruction in raw.INSTRUCTIONS.values() if instruction.move is not None for _, name in instruction.names}
+# Mesa ir3.h: ordinary r0-r47 and a separate, wave-shared r48-r55 register file.
+SHARED_REG_START = 4 * 48
+SHARED_REG_SIZE = 4 * 8
 
 def _matches(word: int, form: str, *, default: bool = False) -> bool:
   instruction = raw.INSTRUCTIONS[form]
@@ -39,19 +43,15 @@ def _match_form(word: int, forms: tuple[str, ...]) -> tuple[str, dict[str, int |
     if _matches(word, form): return form, _read_fields(word, form)
   raise NotImplementedError(f'unsupported IR3 encoding {word:#x}')
 
-def _move_types(name: str) -> tuple[int, int]:
-  prefix, _, suffix = name.partition('.')
-  if prefix in _MOVES:
-    for source, source_name in constants.ENUMS['#type'].items():
-      for destination, destination_name in constants.ENUMS['#type'].items():
-        if suffix == source_name + destination_name: return source, destination
-  raise ValueError(f'unsupported Cat1 instruction {name}')
-
 @dataclass(frozen=True)
 class IR3Register:
   kind: str
   number: int     # GPR
   component: int  # SWIZ
+
+  @property
+  def is_shared(self) -> bool:
+    return self.kind in ('r', 'hr') and SHARED_REG_START // 4 <= self.number < (SHARED_REG_START + SHARED_REG_SIZE) // 4
 
   @functools.cached_property
   def key(self) -> tuple: return self.kind, type(self.number), self.number, type(self.component), self.component
@@ -80,72 +80,68 @@ class IR3Source:
 
   def __hash__(self): return hash(self._key)
 
-@dataclass(frozen=True)
-class MemoryOperands:
-  address: IR3Register
-  value: IR3Register | None
-  offset: int
-  components: int
-  element_bytes: int
-
-def _memory_info(name: str) -> tuple[str, bool, int]:
-  form, _, suffix = name.partition('.')
-  instruction = raw.INSTRUCTIONS.get(form)
-  if instruction is None or instruction.memory is None or suffix not in constants.ENUMS['#type'].values() or not suffix[1:].isdigit():
-    raise ValueError(f'unsupported Cat6 instruction {name}')
-  space, is_load, _, _ = instruction.memory
-  return {'g': 'global', 'l': 'local', 'p': 'private'}[space], is_load, int(suffix[1:]) // 8
-
-# Recognition indexes contain names only; all metadata stays on the instruction.
-_CAT1_FORMS = tuple(name for name, instruction in raw.INSTRUCTIONS.items() if instruction.move is not None)
-_CAT6_FORMS = tuple(name for name, instruction in raw.INSTRUCTIONS.items() if instruction.memory is not None)
+def _memory_info(bitset: str, data_type: int | None) -> tuple[str, bool, int]:
+  # Memory semantics are opcode behavior, not inferred from the XML's disassembly strings.
+  match bitset:
+    case 'ldg' | 'stg': space = 'global'
+    case 'ldl' | 'stl' | 'ldlw' | 'stlw': space = 'local'
+    case 'ldp' | 'stp': space = 'private'
+    case _: raise NotImplementedError(f'unsupported Cat6 instruction {bitset}')
+  match data_type:
+    case mesa.TYPE_U8: width = 1
+    case mesa.TYPE_F16 | mesa.TYPE_U16 | mesa.TYPE_S16: width = 2
+    case mesa.TYPE_F32 | mesa.TYPE_U32 | mesa.TYPE_S32: width = 4
+    case _: raise ValueError(f'unsupported Cat6 type {data_type}')
+  return space, bitset.startswith('ld'), width
 
 @dataclass(frozen=True)
 class IR3Instruction:
-  category: int
-  name: str
+  """One decoded word. Fields retain Mesa names; dsts/srcs are its decoded execution operands."""
+  bitset: str
   dsts: tuple[IR3Register, ...]
   srcs: tuple[IR3Source, ...]
-  sy: bool = False
-  ss: bool = False
-  jp: bool = False
-  sat: bool = False
-  repeat: int = 0
-  nop: int = 0
-  ul: bool = False
-  ei: bool = False
-  condition: str | None = None
-  src_half: bool | None = None
-  dst_half: bool | None = None
-  memory: MemoryOperands | None = None
-  rounding: int = mesa.ROUND_ZERO
+  fields: Mapping[str, int | bool] = field(default_factory=dict)
+  word: int | None = field(default=None, compare=False)
+  operands_decoded: bool = True
+
+  def __post_init__(self):
+    # Copy as well as protect: retaining the caller's dictionary would still permit mutation through an alias.
+    object.__setattr__(self, 'fields', MappingProxyType(dict(self.fields)))
 
   @functools.cached_property
-  def repeated(self) -> tuple['IR3Instruction', ...]:
-    return (self, *(replace(self, dsts=tuple(dst.offset(repeat) for dst in self.dsts),
-      srcs=tuple(replace(source, value=source.value.offset(repeat))
-                 if source.repeat and isinstance(source.value, IR3Register) else source for source in self.srcs))
-      for repeat in range(1, self.repeat + 1)))
+  def description(self):
+    if self.bitset not in raw.INSTRUCTIONS: raise NotImplementedError(f'unsupported IR3 operation {self.bitset}')
+    return raw.INSTRUCTIONS[self.bitset]
+
+  @property
+  def category(self) -> int: return self.description.category
+
+  @property
+  def repeat(self) -> int: return self.fields.get('REPEAT', 0)
+
+  @property
+  def jp(self) -> bool: return bool(self.fields.get('JP', False))
+
+  @functools.cached_property
+  def name(self) -> str:
+    if self.description.move is not None:
+      mnemonic = next(name for condition, name in self.description.names if condition is None or condition(self.fields))
+      return f'{mnemonic}.{constants.ENUMS["#type"][self.fields["SRC_TYPE"]]}{constants.ENUMS["#type"][self.fields["DST_TYPE"]]}'
+    if self.category == 6 and 'TYPE' in self.fields: return f'{self.bitset}.{constants.ENUMS["#type"][self.fields["TYPE"]]}'
+    if self.bitset in ('bar', 'fence'):
+      return self.bitset + ''.join(f'.{flag.lower()}' for flag in ('G', 'L', 'R', 'W') if self.fields.get(flag, False))
+    return self.bitset
 
   @functools.cached_property
   def source_count(self) -> int:
-    if self.category == 1:
-      move = _MOVES[self.name.partition('.')[0]].move
-      assert move is not None
-      return len(move[0])
-    return len(raw.INSTRUCTIONS[self.name].sources)
-
-  @functools.cached_property
-  def src_type(self) -> int | None:
-    return _move_types(self.name)[0] if self.category == 1 else None
-
-  @functools.cached_property
-  def dst_type(self) -> int | None:
-    return _move_types(self.name)[1] if self.category == 1 else None
+    instruction = raw.INSTRUCTIONS[self.bitset]
+    if instruction.move is not None: return len(instruction.move[0])
+    if instruction.category == 6: return 1 if _memory_info(self.bitset, self.fields['TYPE'])[1] else 2
+    return len(instruction.sources)
 
   @property
   def memory_space(self) -> str | None:
-    return _memory_info(self.name)[0] if self.category == 6 else None
+    return _memory_info(self.bitset, self.fields['TYPE'])[0] if self.category == 6 else None
 
   @functools.cached_property
   def dst(self) -> IR3Register | None:
@@ -154,12 +150,7 @@ class IR3Instruction:
 
   @functools.cached_property
   def registers(self) -> tuple[IR3Register, ...]:
-    registers = tuple(source.value for source in self.srcs if isinstance(source.value, IR3Register))
-    registers = self.dsts + registers
-    if self.memory is not None:
-      registers += (self.memory.address,)
-      if self.memory.value is not None: registers += (self.memory.value,)
-    return registers
+    return self.dsts + tuple(source.value for source in self.srcs if isinstance(source.value, IR3Register))
 
   @functools.cached_property
   def has_source_value_modifier(self) -> bool:
@@ -167,7 +158,7 @@ class IR3Instruction:
 
   @functools.cached_property
   def effective_src_half(self) -> bool:
-    if self.src_half is not None: return self.src_half
+    if 'FULL' in self.fields: return not self.fields['FULL']
     widths = {source.value.kind in ('hr', 'hc') for source in self.srcs
               if isinstance(source.value, IR3Register) and source.value.kind in ('r', 'hr', 'c', 'hc')}
     if len(widths) > 1: raise NotImplementedError(f'{self.name} mixed source precision is not implemented')
@@ -189,61 +180,62 @@ def _extract(encoded: int, field: tuple[int, int]) -> int:
   low, width = field
   return (encoded >> low) & ((1 << width) - 1)
 
-def _decode_operand(encoded: int, source: Source, parameters: dict[str, int | bool], *, half: bool = False,
-                    repeat: bool = False, negate: bool | None = None, last: bool = False) -> IR3Source:
+def _decode_operand(encoded: int, source: SourceField, parameters: Mapping[str, int | bool], *, half: bool = False,
+                    repeat: bool = False, last: bool = False) -> IR3Source:
   if type(encoded) is not int or not 0 <= encoded < 1 << source.bits:
     raise ValueError(f'{source.field} must be an unsigned {source.bits}-bit integer')
-  mask, pattern = source.mask, source.match
-  if encoded & mask != pattern: raise NotImplementedError(f'unsupported IR3 encoding for {source.field}: {encoded:#x}')
-  for operand in source.operands:
-    mask, pattern = operand.mask, operand.match
-    if encoded & mask != pattern or operand.condition is not None and not parameters[operand.condition]: continue
-    mask, expected = operand.assertion_mask, operand.assertion_match
-    if encoded & mask != expected: raise ValueError(f'invalid {source.field} constant source encoding')
-    bits = _extract(encoded, operand.value)
+  if encoded & source.mask != source.match:
+    raise NotImplementedError(f'unsupported IR3 encoding for {source.field}: {encoded:#x}')
+  for encoding in source.alternatives:
+    if encoded & encoding.mask != encoding.match: continue
+    if encoding.condition is not None and not parameters[encoding.condition]: continue
+    if encoded & encoding.assertion_mask != encoding.assertion_match:
+      raise ValueError(f'invalid {source.field} constant source encoding')
+
+    bits = _extract(encoded, encoding.value)
     value: IR3Register | int | float
-    match operand.kind:
+    match encoding.kind:
       case 'gpr' | 'const':
-        value = _register('r' if operand.kind == 'gpr' else 'c', bits, _extract(encoded, operand.component), half)
-      case 'int': value = bits - (1 << operand.value[1]) if bits & (1 << (operand.value[1] - 1)) else bits
+        bank = 'r' if encoding.kind == 'gpr' else 'c'
+        value = _register(bank, bits, _extract(encoded, encoding.component), half)
+      case 'int':
+        width = encoding.value[1]
+        value = bits - (1 << width) if bits & (1 << (width - 1)) else bits
       case 'uint': value = bits
-      case '#flut': value = _float_immediate(bits, bool(operand.half))
-      case _: raise NotImplementedError(f'unsupported operand kind {operand.kind}')
-    return IR3Source(value, repeat=repeat, absolute=bool(encoded & operand.absolute),
-                     negate=bool(encoded & operand.negate) if negate is None else negate, last=bool(encoded & operand.last) or last)
+      case '#flut': value = _float_immediate(bits, bool(encoding.half))
+      case _: raise NotImplementedError(f'unsupported operand kind {encoding.kind}')
+    # A separate instruction field replaces embedded negation; LAST can occur in either location.
+    negate = bool(parameters[source.negate]) if source.negate is not None else bool(encoded & encoding.negate)
+    absolute = bool(encoded & encoding.absolute)
+    last = last or bool(encoded & encoding.last)
+    return IR3Source(value, repeat=repeat, absolute=absolute, negate=negate, last=last)
   raise NotImplementedError(f'unsupported IR3 encoding for {source.field}: {encoded:#x}')
 
 def _decode_sources(form: str, fields: dict[str, int | bool], nop: int = 0) -> tuple[IR3Source, ...]:
-  return tuple(_decode_operand(fields[source.field], source, fields, half=not fields['FULL'],
-                               repeat=bool(fields[source.repeat]) and nop == 0 if source.repeat is not None else False,
-                               negate=bool(fields[source.negate]) if source.negate is not None else None)
-               for source in raw.INSTRUCTIONS[form].sources)
+  sources = []
+  for source_field in raw.INSTRUCTIONS[form].sources:
+    repeat = source_field.repeat is not None and bool(fields[source_field.repeat]) and nop == 0
+    sources.append(_decode_operand(fields[source_field.field], source_field, fields, half=not fields['FULL'], repeat=repeat))
+  return tuple(sources)
 
 def _decode_gpr(value: int, half: bool = False) -> IR3Register:
   bits = max(low + width for low, width in constants.REGISTER_FIELDS.values())
   if type(value) is not int or not 0 <= value < 1 << bits: raise ValueError(f'register must be an unsigned {bits}-bit integer')
   return _register('r', _extract(value, constants.REGISTER_FIELDS['GPR']), _extract(value, constants.REGISTER_FIELDS['SWIZ']), half)
 
-def _decode_cat0(word: int) -> IR3Instruction:
-  name, fields = _match_form(word, raw.CATEGORIES[CONTROL_CATEGORY])
-  repeat, eq = fields['REPEAT'], fields['EQ']
+def _decode_cat0(name: str, fields: dict[str, int | bool], word: int) -> IR3Instruction:
   sources: tuple[IR3Source, ...] = ()
-  if eq: raise NotImplementedError(f'{name} EQ is not implemented')
-  if name in ('jump', 'br', 'brao', 'predt', 'predf', 'prede') and repeat:
-    raise NotImplementedError(f'{name} repeat is not implemented')
-  if (branch := raw.INSTRUCTIONS[name].branch) is not None:
-    predicates, offset = branch
-    sources = tuple(IR3Source(IR3Register('p', register, fields[component]), negate=bool(fields[invert]))
-                    for register, component, invert in predicates) + (IR3Source(fields[offset]),)
-  return IR3Instruction(CONTROL_CATEGORY, name, (), sources, sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']), repeat=repeat)
+  if name in ('jump', 'br', 'brao'):
+    # ir3-cat0.xml: COMPn selects p0's component; INVn inverts it. IMMED is the relative target.
+    sources = tuple(IR3Source(IR3Register('p', 0, fields[component]), negate=bool(fields['INV' + component.removeprefix('COMP')]))
+                    for component in fields if component.startswith('COMP')) + (IR3Source(fields['IMMED']),)
+  elif name not in ('nop', 'end', 'predt', 'predf', 'prede'):
+    return IR3Instruction(name, (), (), fields, word, operands_decoded=False)
+  return IR3Instruction(name, (), sources, fields, word)
 
-def _decode_cat1(word: int) -> IR3Instruction:
-  form, fields = _match_form(word, _CAT1_FORMS)
+def _decode_cat1(form: str, fields: dict[str, int | bool], word: int) -> IR3Instruction:
   instruction = raw.INSTRUCTIONS[form]
-  types, rounding = (fields['SRC_TYPE'], fields['DST_TYPE']), fields['ROUND']
-  if rounding != mesa.ROUND_ZERO and (rounding != mesa.ROUND_EVEN or
-                                    types not in ((mesa.TYPE_F32, mesa.TYPE_F16), (mesa.TYPE_U16, mesa.TYPE_F16))):
-    raise NotImplementedError(f'unsupported Cat1 rounding mode {rounding}')
+  if instruction.move is None: return IR3Instruction(form, (), (), fields, word, operands_decoded=False)
   if fields.get('DST_REL', False): raise NotImplementedError('relative Cat1 destination is not implemented')
   assert instruction.move is not None
   source_fields, destination_fields = instruction.move
@@ -252,82 +244,41 @@ def _decode_cat1(word: int) -> IR3Instruction:
                                   repeat=bool(fields.get('SRC_R', False)), last=bool(fields.get('LAST', False)))
                   for name, offset in source_fields)
   destinations = tuple(_decode_gpr(fields[name] + offset, bool(fields['DST_HALF'])) for name, offset in destination_fields)
-  mnemonic = next(name for condition, name in instruction.names if condition is None or condition(fields))
-  name = f'{mnemonic}.{constants.ENUMS["#type"][types[0]]}{constants.ENUMS["#type"][types[1]]}'
-  return IR3Instruction(1, name, destinations, sources, sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']),
-                        sat=bool(fields['DM']), repeat=fields.get('REPEAT', 0), ul=bool(fields['UL']), rounding=rounding)
+  return IR3Instruction(form, destinations, sources, fields, word)
 
-def _decode_cat2(word: int) -> IR3Instruction:
-  name, fields = _match_form(word, raw.CATEGORIES[2])
-  half, repeat = not fields['FULL'], fields['REPEAT']
-  # With no repeat, the source-repeat bits encode the NOP count.
-  nop = int(fields['SRC1_R']) | int(fields['SRC2_R']) << 1 if repeat == 0 else 0
+def _decode_alu(name: str, fields: dict[str, int | bool], word: int) -> IR3Instruction:
+  # ir3-common.xml:#cat2-cat3-nop-encoding: without repeat, the first two source-repeat bits encode NOPs.
+  nop = int(fields['SRC1_R']) | int(fields['SRC2_R']) << 1 if raw.INSTRUCTIONS[name].category in (2, 3) and fields['REPEAT'] == 0 else 0
   sources = _decode_sources(name, fields, nop)
   destination_half = bool(fields['DST_HALF'])
   destination = _decode_gpr(fields['DST'], destination_half)
   condition = constants.ENUMS['#cond'].get(fields['COND']) if 'COND' in fields else None
   if 'COND' in fields and condition is None: raise ValueError(f'invalid IR3 condition {fields["COND"]}')
-  return IR3Instruction(2, name, (destination,), sources, sy=bool(fields['SY']), ss=bool(fields['SS']),
-                        jp=bool(fields['JP']), sat=bool(fields['SAT']), repeat=repeat, nop=nop, ul=bool(fields['UL']),
-                        ei=bool(fields['EI']), condition=condition, src_half=half, dst_half=destination_half)
+  return IR3Instruction(name, (destination,), sources, fields, word)
 
-def _decode_cat3(word: int) -> IR3Instruction:
-  name, fields = _match_form(word, raw.CATEGORIES[3])
-  half, repeat = not fields['FULL'], fields['REPEAT']
-  # ir3-common.xml:#cat2-cat3-nop-encoding uses only the first two bits.
-  nop = int(fields['SRC1_R']) | int(fields['SRC2_R']) << 1 if repeat == 0 else 0
-  sources = _decode_sources(name, fields, nop)
-  destination_half = bool(fields['DST_HALF'])
-  destination = _decode_gpr(fields['DST'], destination_half)
-  return IR3Instruction(3, name, (destination,), sources, sy=bool(fields['SY']), ss=bool(fields['SS']),
-                        jp=bool(fields['JP']), sat=bool(fields['SAT']), repeat=repeat, nop=nop, ul=bool(fields['UL']),
-                        src_half=half, dst_half=destination_half)
-
-def _decode_cat4(word: int) -> IR3Instruction:
-  name, fields = _match_form(word, raw.CATEGORIES[4])
-  half = not fields['FULL']
-  destination_half = bool(fields['DST_HALF'])
-  destination = _decode_gpr(fields['DST'], destination_half)
-  sources = _decode_sources(name, fields)
-  return IR3Instruction(category=4, name=name, dsts=(destination,), srcs=sources, sy=bool(fields['SY']),
-                        ss=bool(fields['SS']), jp=bool(fields['JP']), sat=bool(fields['SAT']),
-                        repeat=fields['REPEAT'], ul=bool(fields['UL']), src_half=half, dst_half=destination_half)
-
-def _decode_cat6(word: int) -> IR3Instruction:
-  form, fields = _match_form(word, _CAT6_FORMS)
-  instruction = raw.INSTRUCTIONS[form]
+def _decode_cat6(form: str, fields: dict[str, int | bool], word: int) -> IR3Instruction:
   try:
-    suffix = constants.ENUMS['#type'][fields['TYPE']]
-    name = f'{form}.{suffix}'
-    _, is_load, element_bytes = _memory_info(name)
-  except (KeyError, ValueError): raise NotImplementedError(f'unsupported {form} type {fields["TYPE"]}') from None
-  if form == 'stg' and not fields['DST_OFF']: raise NotImplementedError('stg requires an immediate destination offset')
-  if not 1 <= fields['SIZE'] <= 4: raise ValueError(f'invalid {name} size {fields["SIZE"]}')
-  assert instruction.memory is not None
-  _, _, data_field, address_field = instruction.memory
+    _, is_load, element_bytes = _memory_info(form, fields['TYPE'])
+  except NotImplementedError: return IR3Instruction(form, (), (), fields, word, operands_decoded=False)
+  except (KeyError, ValueError): raise NotImplementedError(f'unsupported {form} type {fields.get("TYPE")}') from None
+  # ir3-cat6.xml: global forms use SRC1; local/private stores encode their address in DST.
+  address_field = 'SRC1' if form in ('ldg', 'stg') else 'SRC' if is_load else 'DST'
+  data_field = 'DST' if is_load else 'SRC3' if form == 'stg' else 'SRC'
   data = _decode_gpr(fields[data_field], element_bytes < 4)
-  memory = MemoryOperands(address=_decode_gpr(fields[address_field]), value=None if is_load else data,
-                          offset=fields['OFF'], components=fields['SIZE'], element_bytes=element_bytes)
-  return IR3Instruction(6, name, (data,) if is_load else (), (), sy=bool(fields['SY']), jp=bool(fields['JP']), memory=memory)
-
-def _decode_cat7(word: int) -> IR3Instruction:
-  _, fields = _match_form(word, ('bar',))
-  if tuple(fields[flag] for flag in ('G', 'L', 'R', 'W')) != (True, False, False, False):
-    raise NotImplementedError('only bar.g is implemented')
-  return IR3Instruction(7, 'bar.g', (), (), sy=bool(fields['SY']), ss=bool(fields['SS']), jp=bool(fields['JP']))
+  sources = (IR3Source(_decode_gpr(fields[address_field])),) + (() if is_load else (IR3Source(data),))
+  return IR3Instruction(form, (data,) if is_load else (), sources, fields, word)
 
 def _decode_instruction(word: int) -> IR3Instruction:
   category = next(category for category, names in raw.CATEGORIES.items()
                   if word & raw.INSTRUCTIONS[names[0]].category_mask == raw.INSTRUCTIONS[names[0]].category_match)
+  name, fields = _match_form(word, raw.CATEGORIES[category])
   match category:
-    case 0: return _decode_cat0(word)
-    case 1: return _decode_cat1(word)
-    case 2: return _decode_cat2(word)
-    case 3: return _decode_cat3(word)
-    case 4: return _decode_cat4(word)
-    case 6: return _decode_cat6(word)
-    case 7: return _decode_cat7(word)
-    case _: raise NotImplementedError(f'unsupported IR3 category {category}')
+    case 0: return _decode_cat0(name, fields, word)
+    case 1: return _decode_cat1(name, fields, word)
+    case 2 | 3 | 4: return _decode_alu(name, fields, word)
+    case 6: return _decode_cat6(name, fields, word)
+    case 7: return IR3Instruction(name, (), (), fields, word)
+    case _: return IR3Instruction(name, (), (), fields, word, operands_decoded=False)
 
 def decode_ir3(code: bytes) -> list[IR3Instruction]:
   if len(code) % 8: raise ValueError('IR3 code size must be a multiple of 8 bytes')

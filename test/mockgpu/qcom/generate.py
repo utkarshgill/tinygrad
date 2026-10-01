@@ -161,7 +161,7 @@ def _float_value(node: ast.AST) -> float:
     case _: raise ValueError(f'unsupported Mesa float literal: {ast.dump(node)}')
 
 
-def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, dict[str, Any]]) -> list[str]:
+def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, dict[str, Any]]) -> dict[str, Any]:
   enums = {name: {int(value.value, 0): value.displayname for value in enum.values.values()}
            for name, enum in getattr(isa, 'enums', {}).items()}
   floats = {index: struct.unpack('<I', struct.pack('<f', _float_value(ast.parse(value, mode='eval').body)))[0]
@@ -177,26 +177,32 @@ def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, d
       category_mask, category_value = _pattern(parent)
       if mask & category_mask == category_mask and value & category_mask == category_value:
         record['category'] = int(category[1])
-        record['category_pattern'] = _render_pattern((category_mask, category_value), parent)
+        record['category_pattern'] = _pattern_fields((category_mask, category_value), parent)
         break
     display = next((case.display for ancestor in lineage for case in ancestor.cases
                     if case.expr is None and getattr(case, 'display', None)), '')
-    if record.get('category') == 0 and (offset := re.search(r'#\{(\w+)\}', display)):
-      predicates = tuple((int(register), component, invert)
-                         for invert, register, component in re.findall(r'\{(\w+)\}p(\d+)\.\{(\w+)\}', display))
-      record['branch'] = repr((predicates, offset[1]))
     if (move := re.search(r'([a-z][a-z0-9]*)\.\{SRC_TYPE\}\{DST_TYPE\}\s+(.*)', display)):
       operands = move[2].split(',')
       # An invocation index, relative literal, or other extra operand needs its own semantics.
       if not all(re.fullmatch(r'\s*(?:\{\w+\})*\{(?:SRC|DST)\d*\}\s*', operand) for operand in operands): continue
-      sources = tuple(re.findall(r'\{(SRC\d*)\}', move[2]))
-      destinations = tuple(re.findall(r'\{(DST\d*)\}', move[2]))
-      if not sources or not destinations: continue
+      # Display identifies the supported notation and mnemonic, not operand roles or order.
+      # Mesa's encoder maps fields to srcs/dsts; descendants override their parents' maps.
+      maps = {field: expression for ancestor in reversed(lineage) if getattr(ancestor, 'encode', None) is not None
+              for field, expression in ancestor.encode.maps.items()}
+      roles: dict[str, dict[int, str]] = {'srcs': {}, 'dsts': {}}
+      for field, expression in maps.items():
+        if field not in record['fields'] or (role := re.fullmatch(r'src->(srcs|dsts)\[(\d+)\]', expression)) is None: continue
+        index = int(role[2])
+        if index in roles[role[1]]: raise ValueError(f'ambiguous {name} {role[1]}[{index}] mapping')
+        roles[role[1]][index] = field
+      for role_name, fields in roles.items():
+        if not fields or sorted(fields) != list(range(len(fields))): raise ValueError(f'incomplete {name} {role_name} mappings')
+      sources, destinations = (tuple(fields[index] for index in sorted(fields)) for fields in roles.values())
       count = max(len(sources), len(destinations))
       # Cat1 parallel moves fill a single encoded register operand consecutively.
       groups = tuple(tuple((names[index if len(names) > 1 else 0], index if len(names) == 1 else 0)
                            for index in range(count)) for names in (sources, destinations))
-      record['move'] = repr(groups)
+      record['move'] = groups
       names = []
       for ancestor in lineage:
         for case in ancestor.cases:
@@ -205,25 +211,12 @@ def _collect_properties(isa: Any, selected: dict[str, Any], records: dict[str, d
           if (condition := _expression(bitset, case.expr, True)) is None:
             raise ValueError(f'unsupported move-name condition in {name}')
           names.append((condition, variant[1]))
-      variants = ', '.join(f'({"None" if condition is None else "lambda f: " + condition}, {mnemonic!r})'
-                           for condition, mnemonic in (*names, (None, move[1])))
-      record['names'] = f'({variants},)'
-    operands = display.split(',')
-    if len(operands) != 3 or operands[-1].strip() != '{SIZE}': continue
-    for index, operand in enumerate(operands[:2]):
-      if (address := re.search(r'([a-z])\[\{(\w+)\}\{OFF\}\]', operand)) is None: continue
-      if (data := re.search(r'\{(\w+)\}$', operands[1-index].strip())) is None: continue
-      record['memory'] = repr((address[1], index == 1, data[1], address[2]))
-  declarations = (
-    ('ENUMS', 'dict[str, dict[int, str]]', enums),
-    ('FLOAT_IMMEDIATES', 'dict[int, int]', floats),
-  )
-  return ['\n# Shared enum values and literal constants from Mesa.'] + [
-    f'{name}: {annotation} = ' + pformat(value, width=110, sort_dicts=True) + '\n' for name, annotation, value in declarations]
+      record['names'] = (*names, (None, move[1]))
+  return {'ENUMS': enums, 'FLOAT_IMMEDIATES': floats}
 
 
 def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str, dict[str, Any]],
-                    records: dict[str, dict[str, Any]]) -> list[str]:
+                    records: dict[str, dict[str, Any]]) -> dict[str, Any]:
   """Flatten operand alternatives and nested fields into coordinates in the source word.
 
   XML field names and display notation are interpreted here, never while decoding.
@@ -247,7 +240,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
 
   def flatten(name, offset=0, pattern=(0, 0), modifiers=(0, 0, 0), condition=None, assertion=None):
     if name in children:
-      return [operand for child in sorted(children[name]) for operand in flatten(child, offset, pattern, modifiers, condition, assertion)]
+      return [encoding for child in sorted(children[name]) for encoding in flatten(child, offset, pattern, modifiers, condition, assertion)]
     bitset = selected[name]
     fields = defaults(bitset)
     fixed = bitset.get_pattern()
@@ -261,7 +254,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
     if raw_immediate: overrides = []
     if any(not re.fullmatch(r'[A-Za-z_]\w*', isa.expressions[case.expr].expr.strip()) for case in overrides): return []
     cases = overrides + [next((case for case in bitset.cases if case.expr is None), None)]
-    operands = []
+    alternatives = []
     for case in cases:
       case_fields, selector, check = fields, condition, assertion
       if overrides:
@@ -283,7 +276,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
       nested = [field for field in physical.values() if field.type in selected]
       if len(nested) == 1:
         field, = nested
-        operands.extend(flatten(field.type, offset + field.low, pattern, (absolute, negate, last), selector, check))
+        alternatives.extend(flatten(field.type, offset + field.low, pattern, (absolute, negate, last), selector, check))
         continue
       component = (0, 0)
       half = None
@@ -309,23 +302,20 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
         fixed_mask, fixed_value = _pattern(selected[check])
         assert_mask, assert_value = _assertions(selected[check], selected)
         assertion = (fixed_mask | assert_mask, fixed_value & ~assert_mask | assert_value)
-      operands.append(dict(pattern=pattern, condition=selector, kind=kind, value=value, component=component,
-                           half=half, absolute=absolute, negate=negate, last=last, assertion=assertion))
-    return operands
+      alternatives.append(dict(pattern=_pattern_fields(pattern), condition=selector, kind=kind, value=value, component=component,
+                               half=half, absolute=absolute, negate=negate, last=last, assertion=_pattern_fields(assertion)))
+    return alternatives
 
   for name, record in records.items():
     sources = []
     for key, field in sorted(declarations[name].items()):
       if not re.fullmatch(r'SRC\d*', key) or field is None or field.type not in selected: continue
       bitset = selected[field.type]
-      operands = ['Operand(' + ', '.join(f'{key}='
-                                         f'{_render_pattern(value) if key in ("pattern", "assertion") else repr(value)}'
-                                         for key, value in operand.items()) + ')' for operand in flatten(field.type)]
       repeat = key + '_R' if key + '_R' in declarations[name] else None
       negate = key + '_NEG' if key + '_NEG' in declarations[name] else None
-      sources += [f'      Source(field={key!r}, bits={bitset.get_size()}, pattern={_render_pattern(_pattern(bitset), bitset)},',
-                  f'        repeat={repeat!r}, negate={negate!r}, operands=(', *[f'          {operand},' for operand in operands], '        )),']
-    if sources: record['sources'] = '(\n' + '\n'.join(sources) + '\n    )'
+      sources.append(dict(field=key, bits=bitset.get_size(), pattern=_pattern_fields(_pattern(bitset), bitset),
+                          repeat=repeat, negate=negate, alternatives=flatten(field.type)))
+    if sources: record['sources'] = sources
   special = {}
   if '#reg-gpr' in selected:
     number = defaults(selected['#reg-gpr'])['GPR']
@@ -337,8 +327,7 @@ def _collect_sources(isa: Any, selected: dict[str, Any], declarations: dict[str,
           special[field.val] = (display[1], int(display[2]))
   register_fields = {key: (field.low, field.high - field.low + 1) for key, field in
                      defaults(selected['#reg-gpr']).items() if key in ('GPR', 'SWIZ')} if '#reg-gpr' in selected else {}
-  return ['', 'REGISTER_FIELDS: dict[str, tuple[int, int]] = ' + repr(register_fields),
-          'SPECIAL_REGISTERS: dict[int, tuple[str, int]] = ' + repr(special)]
+  return {'REGISTER_FIELDS': register_fields, 'SPECIAL_REGISTERS': special}
 
 
 def _pattern(bitset: Any) -> tuple[int, int]:
@@ -347,10 +336,10 @@ def _pattern(bitset: Any) -> tuple[int, int]:
   return mask, pattern.match & mask
 
 
-def _render_pattern(pattern: tuple[int, int], bitset: Any = None) -> str:
-  """Emit XML bit positions and binary values, not opaque full-word integers."""
+def _pattern_fields(pattern: tuple[int, int], bitset: Any = None) -> tuple[tuple[int, int, int], ...]:
+  """Collect (high, low, value) triples, preserving the XML's pattern boundaries."""
   mask, value = pattern
-  if not mask: return '()'
+  if not mask: return ()
   ranges = []
   ancestor = bitset
   while ancestor is not None and hasattr(ancestor, 'xml'):
@@ -363,9 +352,7 @@ def _render_pattern(pattern: tuple[int, int], bitset: Any = None) -> str:
   if not ranges:
     bits = f'{mask:b}'
     ranges = [(len(bits) - run.start() - 1, len(bits) - run.end()) for run in re.finditer('1+', bits)]
-  fields = [f'FixedBitField({high}, {low}, 0b{(value >> low) & ((1 << (high-low+1)) - 1):0{high-low+1}b})'
-            for high, low in sorted(ranges, reverse=True)]
-  return '(' + ', '.join(fields) + (',' if len(fields) == 1 else '') + ')'
+  return tuple((high, low, (value >> low) & ((1 << (high-low+1)) - 1)) for high, low in sorted(ranges, reverse=True))
 
 
 def _assertions(bitset: Any, selected: dict[str, Any]) -> tuple[int, int]:
@@ -384,8 +371,8 @@ def _assertions(bitset: Any, selected: dict[str, Any]) -> tuple[int, int]:
     bitset = selected[bitset.extends]
 
 
-def collect_instructions(isa: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
-  """Resolve XML parents and collect each instruction's complete description."""
+def collect_instructions(isa: Any) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+  """Resolve XML parents into data records; only render() emits Python declarations."""
   selected = _selected_bitsets(isa)
   declarations: dict[str, dict[str, Any]] = {}
   records: dict[str, dict[str, Any]] = {}
@@ -395,22 +382,20 @@ def collect_instructions(isa: Any) -> tuple[dict[str, dict[str, Any]], list[str]
     declarations[bitset.name] = fields
     if bitset.name.startswith('#'): continue
 
-    physical: list[tuple[str, str, int, str]] = []
-    constants: list[tuple[str, str, int, str]] = []
-    derived: list[tuple[str, str, int, str]] = []
+    physical = {}
+    constants: dict[str, tuple[str, int, str]] = {}
+    derived: dict[str, tuple[str, int, str]] = {}
     for name, field in sorted(fields.items()):
       if field is None: continue
       width = field.high - field.low + 1
       if field.expr is None:
-        physical.append((name, str(field.low), width, field.type))
+        physical[name] = (field.low, width, field.type)
       elif (expression := _field_expression(bitset, field)) is not None:
-        entry = (name, f"lambda f: {expression}", width, field.type)
         # Derived expressions can depend on physical fields and boolean constants.
-        (constants if expression in ("0", "1") else derived).append(entry)
-    entries = {name: f'({origin}, {width}, {kind!r})' for name, origin, width, kind in physical + constants + derived}
-    records[bitset.name] = dict(bits=bitset.get_size(), pattern=_render_pattern(_pattern(bitset), bitset), fields=entries)
-    if (assertions := _assertions(bitset, selected)) != (0, 0): records[bitset.name]['assertions'] = _render_pattern(assertions)
-  shared = _collect_properties(isa, selected, records) + _collect_sources(isa, selected, declarations, records)
+        (constants if expression in ("0", "1") else derived)[name] = (expression, width, field.type)
+    records[bitset.name] = dict(bits=bitset.get_size(), pattern=_pattern_fields(_pattern(bitset), bitset), fields=physical | constants | derived)
+    if (assertions := _assertions(bitset, selected)) != (0, 0): records[bitset.name]['assertions'] = _pattern_fields(assertions)
+  shared = _collect_properties(isa, selected, records) | _collect_sources(isa, selected, declarations, records)
   return records, shared
 
 
@@ -425,7 +410,12 @@ def render(isa: Any) -> dict[str, str]:
 # ruff: noqa: E501
 # Mesa {MESA_COMMIT}; A{GPU_ID}. Instruction and field names are verbatim from XML.
 """
-  type_import = 'from test.mockgpu.qcom.ir3_types import FixedBitField, Instruction, Operand, Source'
+  type_import = 'from test.mockgpu.qcom.ir3_types import FixedBitField, InstructionDescription, OperandEncoding, SourceField'
+  constant_lines = [header, '\n# Shared enum values and literal constants from Mesa.',
+    f'ENUMS: dict[str, dict[int, str]] = {pformat(shared["ENUMS"], width=110, sort_dicts=True)}\n',
+    f'FLOAT_IMMEDIATES: dict[int, int] = {pformat(shared["FLOAT_IMMEDIATES"], width=110, sort_dicts=True)}\n', '',
+    f'REGISTER_FIELDS: dict[str, tuple[int, int]] = {shared["REGISTER_FIELDS"]!r}',
+    f'SPECIAL_REGISTERS: dict[int, tuple[str, int]] = {shared["SPECIAL_REGISTERS"]!r}']
   bitset_lines = [header,
     '# Bitset identifiers are uppercase XML names without the leading #, with punctuation replaced by underscores.',
     '# Fields: (bit position or derived expression, width, XML type).',
@@ -449,16 +439,16 @@ def render(isa: Any) -> dict[str, str]:
               if key == 'fields' or key != 'pattern' and all(instructions[name].get(key) == value for name in names)}
     for name in names:
       constructors[name], defaults[name] = symbol, common
-    bitset_lines += ['', f'# XML: {parent}', f'{symbol} = functools.partial(Instruction,', *_arguments(common, indent=2), ')']
+    bitset_lines += ['', f'# XML: {parent}', f'{symbol} = functools.partial(InstructionDescription,', *_arguments(common, indent=2), ')']
   lines = [header, 'from test.mockgpu.qcom import ir3_bitsets as bitsets', type_import,
-           '', 'INSTRUCTIONS: dict[str, Instruction] = {']
+           '', 'INSTRUCTIONS: dict[str, InstructionDescription] = {']
   for name, instruction in sorted(instructions.items()):
     symbol, common = f'bitsets.{constructors[name]}', defaults[name]
     overrides = {key: value for key, value in instruction.items() if common.get(key) != value}
     if 'fields' in overrides:
       overrides['fields'] = {key: value for key, value in instruction['fields'].items() if common['fields'].get(key) != value}
     if list(overrides) == ['pattern']:
-      lines.append(f'  {name!r}: {symbol}(pattern={instruction["pattern"]}),')
+      lines.append(f'  {name!r}: {symbol}(pattern={_render_value("pattern", instruction["pattern"])}),')
     else:
       base = f'{symbol}.keywords["fields"]' if common['fields'] else None
       lines += [f'  {name!r}: {symbol}(', *_arguments(overrides, indent=4, base_fields=base), '  ),']
@@ -467,24 +457,40 @@ def render(isa: Any) -> dict[str, str]:
             '  if instruction.category == category) for category in sorted({instruction.category for instruction in INSTRUCTIONS.values()',
             '    if instruction.category is not None})}']
   return {name: "\n".join(content).rstrip() + "\n" for name, content in (
-    ("ir3_constants.py", [header, *shared]), ("ir3_bitsets.py", bitset_lines), ("ir3_raw.py", lines))}
+    ("ir3_constants.py", constant_lines), ("ir3_bitsets.py", bitset_lines), ("ir3_raw.py", lines))}
+
+
+def _render_value(key: str, value: Any) -> str:
+  if key in ('pattern', 'assertion', 'assertions', 'category_pattern'):
+    fields = [f'FixedBitField({high}, {low}, 0b{bits:0{high-low+1}b})' for high, low, bits in value]
+    return '(' + ', '.join(fields) + (',' if len(fields) == 1 else '') + ')'
+  if key == 'names':
+    return '(' + ', '.join(f'({"None" if expr is None else "lambda f: " + expr}, {name!r})' for expr, name in value) + ',)'
+  return repr(value)
 
 
 def _arguments(values: dict[str, Any], indent: int, base_fields: str | None = None) -> list[str]:
   """Print constructor arguments, with explicit per-instruction field overrides."""
   lines = []
+  pad = ' ' * indent
   for key, value in values.items():
     if key == 'fields':
-      lines.append(' ' * indent + 'fields={')
-      if base_fields is not None: lines.append(' ' * (indent + 2) + f'**{base_fields},')
-      lines += [' ' * (indent + 2) + f'{name!r}: {field},' for name, field in value.items()]
-      lines.append(' ' * indent + '},')
+      lines.append(pad + 'fields={')
+      if base_fields is not None: lines.append(pad + f'  **{base_fields},')
+      for name, (origin, width, kind) in value.items():
+        lines.append(pad + f'  {name!r}: ({"lambda f: " + origin if isinstance(origin, str) else origin}, {width}, {kind!r}),')
+      lines.append(pad + '},')
+    elif key == 'sources':
+      lines.append(pad + 'sources=(')
+      for source in value:
+        lines += [pad + f'  SourceField(field={source["field"]!r}, bits={source["bits"]}, pattern={_render_value("pattern", source["pattern"])},',
+                  pad + f'    repeat={source["repeat"]!r}, negate={source["negate"]!r}, alternatives=(']
+        for operand in source['alternatives']:
+          lines.append(pad + '      OperandEncoding(' + ', '.join(f'{key}={_render_value(key, val)}' for key, val in operand.items()) + '),')
+        lines.append(pad + '    )),')
+      lines.append(pad + '),')
     else:
-      # Sources are already multiline; their continuation indentation is based on a four-space argument.
-      formatted = str(value).splitlines()
-      lines.append(' ' * indent + f'{key}={formatted[0]}' + (',' if len(formatted) == 1 else ''))
-      lines += [' ' * indent + line[4:] for line in formatted[1:]]
-      if len(formatted) > 1: lines[-1] += ','
+      lines.append(pad + f'{key}={_render_value(key, value)},')
   return lines
 
 

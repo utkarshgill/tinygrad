@@ -6,10 +6,10 @@
 # Fields: (bit position or derived expression, width, XML type).
 # Context-dependent/conflicting fields are absent, never inherited by accident.
 import functools
-from test.mockgpu.qcom.ir3_types import FixedBitField, Instruction, Operand, Source
+from test.mockgpu.qcom.ir3_types import FixedBitField, InstructionDescription, OperandEncoding, SourceField
 
 # XML: #cat6-ldc-common
-CAT6_LDC_COMMON = functools.partial(Instruction,
+CAT6_LDC_COMMON = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'BASE': (1, 3, '#cat6-base'),
@@ -18,16 +18,16 @@ CAT6_LDC_COMMON = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction
-INSTRUCTION = functools.partial(Instruction,
+INSTRUCTION = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'JP': (59, 1, 'bool'),
@@ -38,7 +38,7 @@ INSTRUCTION = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat0
-INSTRUCTION_CAT0 = functools.partial(Instruction,
+INSTRUCTION_CAT0 = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'EQ': (48, 1, 'bool'),
@@ -51,11 +51,10 @@ INSTRUCTION_CAT0 = functools.partial(Instruction,
   },
   category=0,
   category_pattern=(FixedBitField(63, 61, 0b000),),
-  branch=((), 'IMMED'),
 )
 
 # XML: #instruction-cat0-0src
-INSTRUCTION_CAT0_0SRC = functools.partial(Instruction,
+INSTRUCTION_CAT0_0SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'EOGM': (33, 1, 'bool'),
@@ -73,7 +72,7 @@ INSTRUCTION_CAT0_0SRC = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat0-1src
-INSTRUCTION_CAT0_1SRC = functools.partial(Instruction,
+INSTRUCTION_CAT0_1SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'COMP1': (53, 2, '#swiz'),
@@ -90,7 +89,7 @@ INSTRUCTION_CAT0_1SRC = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat0-branch
-INSTRUCTION_CAT0_BRANCH = functools.partial(Instruction,
+INSTRUCTION_CAT0_BRANCH = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'EQ': (48, 1, 'bool'),
@@ -101,7 +100,7 @@ INSTRUCTION_CAT0_BRANCH = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat0-branch-1src
-INSTRUCTION_CAT0_BRANCH_1SRC = functools.partial(Instruction,
+INSTRUCTION_CAT0_BRANCH_1SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'COMP1': (53, 2, '#swiz'),
@@ -115,11 +114,10 @@ INSTRUCTION_CAT0_BRANCH_1SRC = functools.partial(Instruction,
   },
   category=0,
   category_pattern=(FixedBitField(63, 61, 0b000),),
-  branch=(((0, 'COMP1', 'INV1'),), 'IMMED'),
 )
 
 # XML: #instruction-cat0-branch-2src
-INSTRUCTION_CAT0_BRANCH_2SRC = functools.partial(Instruction,
+INSTRUCTION_CAT0_BRANCH_2SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'COMP1': (53, 2, '#swiz'),
@@ -135,11 +133,10 @@ INSTRUCTION_CAT0_BRANCH_2SRC = functools.partial(Instruction,
   },
   category=0,
   category_pattern=(FixedBitField(63, 61, 0b000),),
-  branch=(((0, 'COMP1', 'INV1'), (0, 'COMP2', 'INV2')), 'IMMED'),
 )
 
 # XML: #instruction-cat0-immed
-INSTRUCTION_CAT0_IMMED = functools.partial(Instruction,
+INSTRUCTION_CAT0_IMMED = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'EQ': (48, 1, 'bool'),
@@ -151,11 +148,10 @@ INSTRUCTION_CAT0_IMMED = functools.partial(Instruction,
   },
   category=0,
   category_pattern=(FixedBitField(63, 61, 0b000),),
-  branch=((), 'IMMED'),
 )
 
 # XML: #instruction-cat1
-INSTRUCTION_CAT1 = functools.partial(Instruction,
+INSTRUCTION_CAT1 = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -173,7 +169,7 @@ INSTRUCTION_CAT1 = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat1-mov
-INSTRUCTION_CAT1_MOV = functools.partial(Instruction,
+INSTRUCTION_CAT1_MOV = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -191,7 +187,7 @@ INSTRUCTION_CAT1_MOV = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat1-mov-gpr
-INSTRUCTION_CAT1_MOV_GPR = functools.partial(Instruction,
+INSTRUCTION_CAT1_MOV_GPR = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -217,15 +213,15 @@ INSTRUCTION_CAT1_MOV_GPR = functools.partial(Instruction,
   move=((('SRC', 0),), (('DST', 0),)),
   names=((lambda f: f['SRC_TYPE'] != f['DST_TYPE'], 'cov'), (None, 'mov'),),
   sources=(
-    Source(field='SRC', bits=8, pattern=(),
-      repeat='SRC_R', negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC', bits=8, pattern=(),
+      repeat='SRC_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat1-movs
-INSTRUCTION_CAT1_MOVS = functools.partial(Instruction,
+INSTRUCTION_CAT1_MOVS = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -236,15 +232,15 @@ INSTRUCTION_CAT1_MOVS = functools.partial(Instruction,
   category=1,
   category_pattern=(FixedBitField(63, 61, 0b001),),
   sources=(
-    Source(field='SRC', bits=8, pattern=(),
-      repeat='SRC_R', negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC', bits=8, pattern=(),
+      repeat='SRC_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat1-multi
-INSTRUCTION_CAT1_MULTI = functools.partial(Instruction,
+INSTRUCTION_CAT1_MULTI = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -255,7 +251,7 @@ INSTRUCTION_CAT1_MULTI = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat1-relative
-INSTRUCTION_CAT1_RELATIVE = functools.partial(Instruction,
+INSTRUCTION_CAT1_RELATIVE = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DM': (42, 1, 'bool'),
@@ -271,14 +267,14 @@ INSTRUCTION_CAT1_RELATIVE = functools.partial(Instruction,
   move=((('SRC', 0),), (('DST', 0),)),
   names=((lambda f: f['SRC_TYPE'] != f['DST_TYPE'], 'cov'), (None, 'mov'),),
   sources=(
-    Source(field='SRC', bits=10, pattern=(),
-      repeat='SRC_R', negate=None, operands=(
+    SourceField(field='SRC', bits=10, pattern=(),
+      repeat='SRC_R', negate=None, alternatives=(
       )),
   ),
 )
 
 # XML: #instruction-cat2-1src
-INSTRUCTION_CAT2_1SRC = functools.partial(Instruction,
+INSTRUCTION_CAT2_1SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#dst-gpr-cat2'),
@@ -300,19 +296,19 @@ INSTRUCTION_CAT2_1SRC = functools.partial(Instruction,
   category=2,
   category_pattern=(FixedBitField(63, 61, 0b010),),
   sources=(
-    Source(field='SRC1', bits=16, pattern=(),
-      repeat='SRC1_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=16, pattern=(),
+      repeat='SRC1_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat2-2src
-INSTRUCTION_CAT2_2SRC = functools.partial(Instruction,
+INSTRUCTION_CAT2_2SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#dst-gpr-cat2'),
@@ -335,27 +331,27 @@ INSTRUCTION_CAT2_2SRC = functools.partial(Instruction,
   category=2,
   category_pattern=(FixedBitField(63, 61, 0b010),),
   sources=(
-    Source(field='SRC1', bits=16, pattern=(),
-      repeat='SRC1_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=16, pattern=(),
+      repeat='SRC1_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=16, pattern=(),
-      repeat='SRC2_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC2', bits=16, pattern=(),
+      repeat='SRC2_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat2-2src-cond
-INSTRUCTION_CAT2_2SRC_COND = functools.partial(Instruction,
+INSTRUCTION_CAT2_2SRC_COND = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'COND': (48, 3, '#cond'),
@@ -379,27 +375,27 @@ INSTRUCTION_CAT2_2SRC_COND = functools.partial(Instruction,
   category=2,
   category_pattern=(FixedBitField(63, 61, 0b010),),
   sources=(
-    Source(field='SRC1', bits=16, pattern=(),
-      repeat='SRC1_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=16, pattern=(),
+      repeat='SRC1_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=16, pattern=(),
-      repeat='SRC2_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC2', bits=16, pattern=(),
+      repeat='SRC2_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat2-2src-input
-INSTRUCTION_CAT2_2SRC_INPUT = functools.partial(Instruction,
+INSTRUCTION_CAT2_2SRC_INPUT = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#dst-gpr-cat2'),
@@ -422,27 +418,27 @@ INSTRUCTION_CAT2_2SRC_INPUT = functools.partial(Instruction,
   category=2,
   category_pattern=(FixedBitField(63, 61, 0b010),),
   sources=(
-    Source(field='SRC1', bits=16, pattern=(),
-      repeat='SRC1_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=16, pattern=(),
+      repeat='SRC1_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=16, pattern=(),
-      repeat='SRC2_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC2', bits=16, pattern=(),
+      repeat='SRC2_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat3
-INSTRUCTION_CAT3 = functools.partial(Instruction,
+INSTRUCTION_CAT3 = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -466,27 +462,27 @@ INSTRUCTION_CAT3 = functools.partial(Instruction,
   category=3,
   category_pattern=(FixedBitField(63, 61, 0b011),),
   sources=(
-    Source(field='SRC1', bits=13, pattern=(),
-      repeat='SRC1_R', negate='SRC1_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=13, pattern=(),
+      repeat='SRC1_R', negate='SRC1_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat='SRC2_R', negate='SRC2_NEG', operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat='SRC2_R', negate='SRC2_NEG', alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC3', bits=13, pattern=(),
-      repeat='SRC3_R', negate='SRC3_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC3', bits=13, pattern=(),
+      repeat='SRC3_R', negate='SRC3_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat3-alt
-INSTRUCTION_CAT3_ALT = functools.partial(Instruction,
+INSTRUCTION_CAT3_ALT = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -513,27 +509,27 @@ INSTRUCTION_CAT3_ALT = functools.partial(Instruction,
   category=3,
   category_pattern=(FixedBitField(63, 61, 0b011),),
   sources=(
-    Source(field='SRC1', bits=13, pattern=(),
-      repeat='SRC1_R', negate='SRC1_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=13, pattern=(),
+      repeat='SRC1_R', negate='SRC1_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat='SRC2_R', negate='SRC2_NEG', operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat='SRC2_R', negate='SRC2_NEG', alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC3', bits=13, pattern=(),
-      repeat='SRC3_R', negate='SRC3_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC3', bits=13, pattern=(),
+      repeat='SRC3_R', negate='SRC3_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat3-dp
-INSTRUCTION_CAT3_DP = functools.partial(Instruction,
+INSTRUCTION_CAT3_DP = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -557,27 +553,27 @@ INSTRUCTION_CAT3_DP = functools.partial(Instruction,
   category=3,
   category_pattern=(FixedBitField(63, 61, 0b011),),
   sources=(
-    Source(field='SRC1', bits=13, pattern=(),
-      repeat='SRC1_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=13, pattern=(),
+      repeat='SRC1_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat='SRC2_R', negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat='SRC2_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC3', bits=13, pattern=(),
-      repeat='SRC3_R', negate='SRC3_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC3', bits=13, pattern=(),
+      repeat='SRC3_R', negate='SRC3_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat3-wmm
-INSTRUCTION_CAT3_WMM = functools.partial(Instruction,
+INSTRUCTION_CAT3_WMM = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -603,27 +599,27 @@ INSTRUCTION_CAT3_WMM = functools.partial(Instruction,
   category=3,
   category_pattern=(FixedBitField(63, 61, 0b011),),
   sources=(
-    Source(field='SRC1', bits=13, pattern=(),
-      repeat='SRC1_R', negate='SRC1_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC1', bits=13, pattern=(),
+      repeat='SRC1_R', negate='SRC1_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat='SRC2_R', negate='SRC2_NEG', operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat='SRC2_R', negate='SRC2_NEG', alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC3', bits=13, pattern=(),
-      repeat='SRC3_R', negate='SRC3_NEG', operands=(
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
-        Operand(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
+    SourceField(field='SRC3', bits=13, pattern=(),
+      repeat='SRC3_R', negate='SRC3_NEG', alternatives=(
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition='IMMED_ENCODING', kind='uint', value=(0, 12), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 12, 0b1),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=(FixedBitField(12, 11, 0b10),)),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b00), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat4
-INSTRUCTION_CAT4 = functools.partial(Instruction,
+INSTRUCTION_CAT4 = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -642,19 +638,19 @@ INSTRUCTION_CAT4 = functools.partial(Instruction,
   category=4,
   category_pattern=(FixedBitField(63, 61, 0b100),),
   sources=(
-    Source(field='SRC', bits=16, pattern=(),
-      repeat='SRC_R', negate=None, operands=(
-        Operand(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
-        Operand(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
+    SourceField(field='SRC', bits=16, pattern=(),
+      repeat='SRC_R', negate=None, alternatives=(
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b100),), condition=None, kind='int', value=(0, 11), component=(0, 0), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1010),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=False, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 10, 0b1011),), condition=None, kind='#flut', value=(0, 10), component=(0, 0), half=True, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(12, 11, 0b10),), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=32768, negate=16384, last=0, assertion=()),
+        OperandEncoding(pattern=(FixedBitField(13, 11, 0b000), FixedBitField(9, 8, 0b00)), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=32768, negate=16384, last=1024, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat5-brcst
-INSTRUCTION_CAT5_BRCST = functools.partial(Instruction,
+INSTRUCTION_CAT5_BRCST = functools.partial(InstructionDescription,
   bits=64,
   fields={
     '3D': (48, 1, 'bool'),
@@ -686,17 +682,17 @@ INSTRUCTION_CAT5_BRCST = functools.partial(Instruction,
   category=5,
   category_pattern=(FixedBitField(63, 61, 0b101),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
   ),
 )
 
 # XML: #instruction-cat5-quad-shuffle
-INSTRUCTION_CAT5_QUAD_SHUFFLE = functools.partial(Instruction,
+INSTRUCTION_CAT5_QUAD_SHUFFLE = functools.partial(InstructionDescription,
   bits=64,
   fields={
     '3D': (48, 1, 'bool'),
@@ -727,17 +723,17 @@ INSTRUCTION_CAT5_QUAD_SHUFFLE = functools.partial(Instruction,
   category=5,
   category_pattern=(FixedBitField(63, 61, 0b101),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
   ),
 )
 
 # XML: #instruction-cat5-tex
-INSTRUCTION_CAT5_TEX = functools.partial(Instruction,
+INSTRUCTION_CAT5_TEX = functools.partial(InstructionDescription,
   bits=64,
   fields={
     '3D': (48, 1, 'bool'),
@@ -767,20 +763,20 @@ INSTRUCTION_CAT5_TEX = functools.partial(Instruction,
   category=5,
   category_pattern=(FixedBitField(63, 61, 0b101),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC3', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC3', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
   ),
 )
 
 # XML: #instruction-cat5-tex-base
-INSTRUCTION_CAT5_TEX_BASE = functools.partial(Instruction,
+INSTRUCTION_CAT5_TEX_BASE = functools.partial(InstructionDescription,
   bits=64,
   fields={
   },
@@ -788,20 +784,20 @@ INSTRUCTION_CAT5_TEX_BASE = functools.partial(Instruction,
   category=5,
   category_pattern=(FixedBitField(63, 61, 0b101),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
-    Source(field='SRC3', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
+    SourceField(field='SRC3', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
       )),
   ),
 )
 
 # XML: #instruction-cat6-a3xx
-INSTRUCTION_CAT6_A3XX = functools.partial(Instruction,
+INSTRUCTION_CAT6_A3XX = functools.partial(InstructionDescription,
   bits=64,
   fields={
   },
@@ -810,7 +806,7 @@ INSTRUCTION_CAT6_A3XX = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat6-a3xx-atomic-1src
-INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC = functools.partial(Instruction,
+INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -829,21 +825,21 @@ INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a3xx-atomic-2src
-INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC = functools.partial(Instruction,
+INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -862,21 +858,21 @@ INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a3xx-ld
-INSTRUCTION_CAT6_A3XX_LD = functools.partial(Instruction,
+INSTRUCTION_CAT6_A3XX_LD = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -891,15 +887,15 @@ INSTRUCTION_CAT6_A3XX_LD = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a3xx-st
-INSTRUCTION_CAT6_A3XX_ST = functools.partial(Instruction,
+INSTRUCTION_CAT6_A3XX_ST = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (41, 8, '#reg-gpr'),
@@ -916,15 +912,15 @@ INSTRUCTION_CAT6_A3XX_ST = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a6xx
-INSTRUCTION_CAT6_A6XX = functools.partial(Instruction,
+INSTRUCTION_CAT6_A6XX = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'BASE': (1, 3, '#cat6-base'),
@@ -942,7 +938,7 @@ INSTRUCTION_CAT6_A6XX = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat6-a6xx-atomic-global
-INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL = functools.partial(Instruction,
+INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -961,21 +957,21 @@ INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a6xx-ibo-1src
-INSTRUCTION_CAT6_A6XX_IBO_1SRC = functools.partial(Instruction,
+INSTRUCTION_CAT6_A6XX_IBO_1SRC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'BASE': (1, 3, '#cat6-base'),
@@ -998,7 +994,7 @@ INSTRUCTION_CAT6_A6XX_IBO_1SRC = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat6-a6xx-ibo-atomic
-INSTRUCTION_CAT6_A6XX_IBO_ATOMIC = functools.partial(Instruction,
+INSTRUCTION_CAT6_A6XX_IBO_ATOMIC = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'BASE': (1, 3, '#cat6-base'),
@@ -1021,19 +1017,19 @@ INSTRUCTION_CAT6_A6XX_IBO_ATOMIC = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-a6xx-ibo-load-store
-INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE = functools.partial(Instruction,
+INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'BASE': (1, 3, '#cat6-base'),
@@ -1059,19 +1055,19 @@ INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE = functools.partial(Instruction,
   category=6,
   category_pattern=(FixedBitField(63, 61, 0b110),),
   sources=(
-    Source(field='SRC1', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC1', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
-    Source(field='SRC2', bits=8, pattern=(),
-      repeat=None, negate=None, operands=(
-        Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+    SourceField(field='SRC2', bits=8, pattern=(),
+      repeat=None, negate=None, alternatives=(
+        OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
       )),
   ),
 )
 
 # XML: #instruction-cat6-ldg
-INSTRUCTION_CAT6_LDG = functools.partial(Instruction,
+INSTRUCTION_CAT6_LDG = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST': (32, 8, '#reg-gpr'),
@@ -1082,7 +1078,7 @@ INSTRUCTION_CAT6_LDG = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat6-stg
-INSTRUCTION_CAT6_STG = functools.partial(Instruction,
+INSTRUCTION_CAT6_STG = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'DST_OFF': (40, 1, 'bool'),
@@ -1093,7 +1089,7 @@ INSTRUCTION_CAT6_STG = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat7
-INSTRUCTION_CAT7 = functools.partial(Instruction,
+INSTRUCTION_CAT7 = functools.partial(InstructionDescription,
   bits=64,
   fields={
   },
@@ -1102,7 +1098,7 @@ INSTRUCTION_CAT7 = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat7-barrier
-INSTRUCTION_CAT7_BARRIER = functools.partial(Instruction,
+INSTRUCTION_CAT7_BARRIER = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'G': (54, 1, 'bool'),
@@ -1118,7 +1114,7 @@ INSTRUCTION_CAT7_BARRIER = functools.partial(Instruction,
 )
 
 # XML: #instruction-cat7-data
-INSTRUCTION_CAT7_DATA = functools.partial(Instruction,
+INSTRUCTION_CAT7_DATA = functools.partial(InstructionDescription,
   bits=64,
   fields={
     'JP': (59, 1, 'bool'),

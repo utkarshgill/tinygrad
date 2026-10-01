@@ -3,14 +3,14 @@ import ctypes, errno, mmap, pytest, threading, time
 from tinygrad.runtime.autogen import kgsl, libc, mesa
 import tinygrad.runtime.ops_qcom as ops_qcom
 from tinygrad.runtime.ops_qcom import QCOMDevice, pkt4_hdr, pkt7_hdr, qreg
-from test.mockgpu.qcom.qcomdriver import GPUAddressSpace, GPUObject, KGSLDrawContext, KGSLSubmission, QCOMDriver, _ioctl_request
+from test.mockgpu.qcom.qcomdriver import GPUObject, KGSLDrawContext, KGSLFileDesc, KGSLSubmission, QCOMDriver, _ioctl_request
 
 @pytest.mark.parametrize('ioctl', [kgsl.IOCTL_KGSL_GPUOBJ_ALLOC, kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID])
 @pytest.mark.parametrize('changed_bit', [0, 8, 16, 30])
 def test_ioctl_rejects_malformed_request_before_reading_arguments(ioctl, changed_bit):
-  driver = QCOMDriver()
+  file = KGSLFileDesc(1, QCOMDriver())
   with pytest.raises(NotImplementedError, match='unsupported KGSL ioctl request'):
-    driver.kgsl_ioctl(_ioctl_request(ioctl) ^ (1 << changed_bit), 0, 1)
+    file.ioctl(file.fd, _ioctl_request(ioctl) ^ (1 << changed_bit), 0)
 
 def test_fault_does_not_replay_retired_submissions(monkeypatch):
   driver = QCOMDriver()
@@ -26,33 +26,104 @@ def test_fault_does_not_replay_retired_submissions(monkeypatch):
   monkeypatch.setattr(context.gpu, 'execute', execute)
   monkeypatch.setattr(other.gpu, 'execute', execute)
   words = [(ctypes.c_uint32 * 1)(value) for value in (1, 2, 3, 4)]
-  driver.pending_submissions = [KGSLSubmission(context_id, timestamp, ctypes.addressof(word), ctypes.sizeof(word))
-                                for context_id, timestamp, word in zip((1, 1, 1, 2), (1, 2, 3, 1), words, strict=True)]
+  for context_id, timestamp, word in zip((1, 1, 1, 2), (1, 2, 3, 1), words, strict=True):
+    driver._register_object(GPUObject(ctypes.sizeof(word), driver.contexts[context_id].owner_fd, ctypes.addressof(word)))
+    driver.contexts[context_id].drawqueue.append(KGSLSubmission(timestamp, ctypes.addressof(word), ctypes.sizeof(word)))
   with pytest.raises(ValueError, match='injected fault'): driver._drain()
   assert context.completed_timestamp == 1 and context.faulted
-  assert [(item.context_id, item.timestamp) for item in driver.pending_submissions] == [(2, 1)]
+  assert not context.drawqueue and [item.timestamp for item in other.drawqueue] == [1]
   driver._drain()
   assert calls == [1, 2, 4]
   assert other.completed_timestamp == 1 and not other.faulted
-  assert driver.pending_submissions == []
+  assert not other.drawqueue
 
   request = kgsl.struct_kgsl_gpu_command(context_id=1)
   with pytest.raises(RuntimeError, match='faulted KGSL draw context'):
-    driver._gpu_command(ctypes.addressof(request), 1)
+    driver._gpu_command(request, 1)
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=2)
   with pytest.raises(RuntimeError, match='faulted KGSL draw context'):
-    driver._waittimestamp(ctypes.addressof(wait), 1)
+    driver._waittimestamp(wait, 1)
   assert context.next_timestamp == 3
 
 def test_out_of_order_submission_is_rejected_before_execution():
   driver = QCOMDriver()
   driver.contexts[1] = context = KGSLDrawContext(1, next_timestamp=2)
   words = (ctypes.c_uint32 * 2)(pkt4_hdr(0x200, 1), 7)
-  driver.pending_submissions = [KGSLSubmission(1, 2, ctypes.addressof(words), ctypes.sizeof(words))]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(2, ctypes.addressof(words), ctypes.sizeof(words)))
   with pytest.raises(RuntimeError, match='out-of-order'): driver._drain()
   assert context.gpu.registers == {}
   assert context.completed_timestamp == 0 and context.faulted
-  assert driver.pending_submissions == []
+  assert not context.drawqueue
+
+@pytest.mark.parametrize('blocked', (False, True))
+def test_command_mapping_is_checked_before_first_or_resumed_read(blocked, monkeypatch):
+  driver = QCOMDriver()
+  driver.contexts[1] = context = KGSLDrawContext(1, next_timestamp=1)
+  words = (ctypes.c_uint32 * 1)(0)
+  object_id = driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
+  calls = []
+  check_range = driver._gpu_object_for_range
+
+  def check(address, size, owner):
+    calls.append('check')
+    return check_range(address, size, owner)
+
+  def read(_submission):
+    calls.append('read')
+    return (0,)  # Intercept the raw read; no invalid pointer is ever dereferenced.
+
+  monkeypatch.setattr(driver, '_gpu_object_for_range', check)
+  monkeypatch.setattr(KGSLSubmission, 'pm4_words', read)
+  monkeypatch.setattr(context.gpu, 'execute', lambda _words, cursor: cursor)
+  if blocked:
+    driver._drain()
+    assert calls == ['check', 'read'] and len(context.drawqueue) == 1
+  driver._free_object(object_id, 1)
+  calls.clear()
+  with pytest.raises(ValueError, match='invalid GPU memory range'):
+    driver._drain()
+  assert calls == ['check'] and context.faulted
+  assert context.completed_timestamp == 0 and not context.drawqueue
+
+def test_close_removes_only_its_owner_and_preserves_borrowed_memory(monkeypatch):
+  driver = QCOMDriver()
+  files = [driver.open('/dev/kgsl-3d0', 0, 0, driver.tracked_files[0]) for _ in range(2)]
+  words = (ctypes.c_uint32 * 2)(pkt4_hdr(0x200, 1), 7)
+  objects = [GPUObject(ctypes.sizeof(words), file.fd, ctypes.addressof(words), user_mem=True) for file in files]
+  for gpu_object in objects: driver._register_object(gpu_object)
+  driver._register_object(GPUObject(0x1000, files[0].fd))
+  for context_id, file in enumerate((files[0], files[0], files[1]), 1):
+    driver.contexts[context_id] = context = KGSLDrawContext(file.fd, next_timestamp=1)
+    context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
+  closed_contexts = (driver.contexts[1], driver.contexts[2])
+  remaining_context = driver.contexts[3]
+  errors = [ValueError('first'), ValueError('second')]
+  driver.submission_errors.update((file.fd, error) for file, error in zip(files, errors))
+  assert driver._gpu_object_for_range(ctypes.addressof(words), ctypes.sizeof(words), files[0].fd) is objects[0]
+  unmaps = []
+  monkeypatch.setattr(libc, 'munmap', lambda *args: unmaps.append(args))
+
+  assert files[0].close(files[0].fd) == files[0].close(files[0].fd) == 0
+
+  assert driver.contexts == {3: remaining_context}
+  assert all(not context.drawqueue for context in closed_contexts)
+  assert list(driver.gpu_objects.values()) == [objects[1]]
+  assert driver.submission_errors == {files[1].fd: errors[1]}
+  assert driver._last_range is None and not unmaps
+  assert tuple(words) == (pkt4_hdr(0x200, 1), 7)
+  driver._drain()
+  assert remaining_context.completed_timestamp == 1 and remaining_context.gpu.registers == {0x200: 7}
+  assert all(context.completed_timestamp == 0 for context in closed_contexts)
+  calls = []
+  monkeypatch.setattr(driver, 'kgsl_mmap', lambda *args: calls.append(args))
+  for request in (kgsl.IOCTL_KGSL_DRAWCTXT_CREATE, kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID):
+    monkeypatch.setitem(driver.ioctl_handlers, _ioctl_request(request), (request.args[3], lambda *args: calls.append(args)))
+    with pytest.raises(OSError) as error: files[0].ioctl(files[0].fd, _ioctl_request(request), 0)
+    assert error.value.errno == errno.EBADF
+  with pytest.raises(OSError) as error: files[0].mmap(0, 0, 0, 0, files[0].fd, 0)
+  assert error.value.errno == errno.EBADF and not calls
 
 def test_device_information():
   driver = QCOMDriver()
@@ -82,8 +153,12 @@ def test_create_draw_context():
 
   assert request.drawctxt_id == 1
   assert driver.contexts[1].owner_fd == file.fd
-  assert isinstance(driver.contexts[1].gpu.check_range, GPUAddressSpace)
-  assert driver.contexts[1].gpu.check_range.owner_fd == file.fd
+  owned, other = GPUObject(0x1000, file.fd, 0x100000), GPUObject(0x1000, file.fd + 1, 0x200000)
+  driver._register_object(owned)
+  driver._register_object(other)
+  check_range = driver.contexts[1].gpu.check_range
+  assert check_range(0x100004, 4) is owned
+  with pytest.raises(ValueError, match='invalid GPU memory range'): check_range(0x200004, 4)
 
 def test_set_maximum_power_constraint():
   driver = QCOMDriver()
@@ -133,10 +208,10 @@ def test_allocate_gpu_object_validates_rounded_size_before_metadata(size, expect
   request = kgsl.struct_kgsl_gpuobj_alloc(size=size, flags=kgsl.KGSL_MEMFLAGS_USE_CPU_MAP, id=99,
                                         metadata=1 if expected is None else 0, metadata_len=1)
   if expected is None:
-    with pytest.raises(ValueError, match='allocation size'): driver._gpuobj_alloc(ctypes.addressof(request), 1)
+    with pytest.raises(ValueError, match='allocation size'): driver._gpuobj_alloc(request, 1)
     assert not driver.gpu_objects and driver.next_object_id == 1 and request.id == 99
   else:
-    assert driver._gpuobj_alloc(ctypes.addressof(request), 1) == 0
+    assert driver._gpuobj_alloc(request, 1) == 0
     assert request.size == request.mmapsize == driver.gpu_objects[request.id].size == expected
 
 def test_allocate_gpu_object_normalizes_alignment_hint():
@@ -406,40 +481,30 @@ def test_range_lookup_cache_rechecks_live_identity_bounds_and_owner():
     driver._gpu_object_for_range(address + 0x2004, 4, 7)
   assert driver._gpu_object_for_range(address + 0x4004, 4, 7) is replacement
 
-def test_gpu_address_space_snapshot_filters_owner_and_tracks_mappings():
+@pytest.mark.parametrize('close', (False, True))
+@pytest.mark.parametrize('fail', (False, True))
+def test_gpu_object_release_waits_for_inflight_drain(close, fail, monkeypatch):
   driver = QCOMDriver()
-  owned = GPUObject(0x1000, 7, address=0x100000)
-  other = GPUObject(0x2000, 8, address=0x200000)
-  unmapped = GPUObject(0x1000, 7)
-  driver.gpu_objects.update({1: owned, 2: other, 3: unmapped})
-  address_space = GPUAddressSpace(driver, 7)
-
-  assert address_space.snapshot() == ((0x100000, 0x101000),)
-  assert address_space(0x100004, 4) is owned
-
-  owned.address = 0x300000
-  assert address_space.snapshot() == ((0x300000, 0x301000),)
-  driver.gpu_objects.pop(1)
-  assert address_space.snapshot() == ()
-  with pytest.raises(ValueError, match='invalid GPU memory range'):
-    address_space(0x300000, 4)
-
-def test_gpu_object_free_waits_for_inflight_drain(monkeypatch):
-  driver = QCOMDriver()
+  file = KGSLFileDesc(1, driver)
   context = KGSLDrawContext(1, next_timestamp=1)
   driver.contexts[1] = context
-  driver.gpu_objects[1] = GPUObject(0x1000, 1, address=0x100000)
   words = (ctypes.c_uint32 * 1)(0)
-  driver.pending_submissions = [KGSLSubmission(1, 1, ctypes.addressof(words), ctypes.sizeof(words))]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
   entered, release, free_done = threading.Event(), threading.Event(), threading.Event()
 
   def execute(_words, _cursor):
     entered.set()
     assert release.wait(1)
+    if fail: raise ValueError('injected fault')
     return None
 
   monkeypatch.setattr(context.gpu, 'execute', execute)
-  drain = threading.Thread(target=driver._drain)
+  errors = []
+  def drain_submissions():
+    try: driver._drain()
+    except ValueError as error: errors.append(str(error))
+  drain = threading.Thread(target=drain_submissions)
   drain.start()
   assert entered.wait(1)
 
@@ -448,7 +513,8 @@ def test_gpu_object_free_waits_for_inflight_drain(monkeypatch):
 
   def free_object():
     try:
-      result.append(driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_FREE), ctypes.addressof(free), 1))
+      result.append(driver.kgsl_close(1) if close else
+                    file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_GPUOBJ_FREE), ctypes.addressof(free)))
     except BaseException as error:
       result.append(error)
     finally:
@@ -468,7 +534,10 @@ def test_gpu_object_free_waits_for_inflight_drain(monkeypatch):
     freeing.join(timeout=1)
 
   assert result == [0]
+  assert errors == (['injected fault'] if fail else [])
+  assert context.faulted is fail
   assert 1 not in driver.gpu_objects
+  assert bool(driver.contexts) is not close
 
 def test_sharedmem_free_enforces_owner_and_invalid_handles():
   driver = QCOMDriver()
@@ -562,9 +631,9 @@ def test_submit_gpu_command():
     file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_GPU_COMMAND), ctypes.addressof(request))
 
     assert request.timestamp == 1
-    assert driver.pending_submissions == [
-      KGSLSubmission(context.drawctxt_id, 1, address, 8)
-    ]
+    draw_context = driver.contexts[context.drawctxt_id]
+    assert draw_context.completed_timestamp == 0
+    assert list(draw_context.drawqueue) == [KGSLSubmission(1, address, 8)]
   finally:
     libc.munmap(address, allocation.mmapsize)
 
@@ -599,7 +668,7 @@ def test_drain_submission_updates_context_gpu():
     draw_context = driver.contexts[context.drawctxt_id]
     assert draw_context.gpu.registers == {register: 0x12345678, register + 1: 0x9abcdef0}
     assert draw_context.completed_timestamp == request.timestamp == 1
-    assert driver.pending_submissions == []
+    assert not draw_context.drawqueue
   finally:
     libc.munmap(address, allocation.mmapsize)
 
@@ -615,8 +684,8 @@ def test_wait_timestamp_drains_submission():
   draw_context = driver.contexts[context.drawctxt_id]
   draw_context.next_timestamp = 1
   command_words = (ctypes.c_uint32 * 2)(pkt4_hdr(0x200, 1), 7)
-  driver.pending_submissions.append(KGSLSubmission(
-    context.drawctxt_id, 1, ctypes.addressof(command_words), ctypes.sizeof(command_words)))
+  driver._register_object(GPUObject(ctypes.sizeof(command_words), file.fd, ctypes.addressof(command_words)))
+  draw_context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(command_words), ctypes.sizeof(command_words)))
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=context.drawctxt_id, timestamp=1, timeout=0xffffffff)
 
   file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait))
@@ -641,6 +710,7 @@ def test_wait_timestamp_rejects_unissued_timestamp():
 
 def test_wait_timestamp_timeout_preserves_blocked_cursor_and_pending_work(monkeypatch):
   driver = QCOMDriver()
+  file = KGSLFileDesc(1, driver)
   context = KGSLDrawContext(1, next_timestamp=1)
   driver.contexts[1] = context
   cursors = []
@@ -651,23 +721,25 @@ def test_wait_timestamp_timeout_preserves_blocked_cursor_and_pending_work(monkey
 
   monkeypatch.setattr(context.gpu, 'execute', execute)
   words = (ctypes.c_uint32 * 1)(0)
-  submission = KGSLSubmission(1, 1, ctypes.addressof(words), ctypes.sizeof(words))
-  driver.pending_submissions = [submission]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  submission = KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words))
+  context.drawqueue.append(submission)
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=20)
 
   started = time.monotonic()
   with pytest.raises(OSError) as error:
-    driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
+    file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait))
   elapsed = time.monotonic() - started
 
   assert error.value.errno == errno.ETIMEDOUT
   assert elapsed >= 0.015
   assert cursors[0] == 0 and cursors.count(0) == 1
-  assert submission.cursor == 1 and driver.pending_submissions == [submission]
+  assert submission.cursor == 1 and list(context.drawqueue) == [submission]
   assert context.completed_timestamp == 0 and not context.faulted
 
 def test_wait_timestamp_retries_until_delayed_completion(monkeypatch):
   driver = QCOMDriver()
+  file = KGSLFileDesc(1, driver)
   context = KGSLDrawContext(1, next_timestamp=1)
   driver.contexts[1] = context
   released = threading.Event()
@@ -676,7 +748,8 @@ def test_wait_timestamp_retries_until_delayed_completion(monkeypatch):
 
   monkeypatch.setattr(context.gpu, 'execute', execute)
   words = (ctypes.c_uint32 * 1)(0)
-  driver.pending_submissions = [KGSLSubmission(1, 1, ctypes.addressof(words), ctypes.sizeof(words))]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=200)
 
   def release_later():
@@ -686,17 +759,35 @@ def test_wait_timestamp_retries_until_delayed_completion(monkeypatch):
   setter = threading.Thread(target=release_later)
   setter.start()
   try:
-    driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
+    file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait))
   finally:
     released.set()
     setter.join(timeout=1)
 
   assert not setter.is_alive()
-  assert context.completed_timestamp == 1 and driver.pending_submissions == []
+  assert context.completed_timestamp == 1 and not context.drawqueue
+
+def test_wait_timestamp_stops_when_its_owner_closes(monkeypatch):
+  driver = QCOMDriver()
+  file = driver.open('/dev/kgsl-3d0', 0, 0, driver.tracked_files[0])
+  driver.contexts[1] = context = KGSLDrawContext(file.fd, next_timestamp=1)
+  words = (ctypes.c_uint32 * 1)(0)
+  driver._register_object(GPUObject(ctypes.sizeof(words), file.fd, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
+  monkeypatch.setattr(context.gpu, 'execute', lambda _words, cursor: cursor)
+  monkeypatch.setattr(time, 'sleep', lambda _delay: file.close(file.fd))
+  wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=0)
+
+  with pytest.raises(ValueError, match='invalid KGSL draw context'):
+    file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait))
+
+  assert context.completed_timestamp == 0 and not context.drawqueue
+  assert not driver.contexts and not driver.gpu_objects
 
 @pytest.mark.parametrize('timeout', (0, 0xffffffff))
 def test_wait_timestamp_infinite_timeout_waits_for_setter(timeout, monkeypatch):
   driver = QCOMDriver()
+  file = KGSLFileDesc(1, driver)
   context = KGSLDrawContext(1, next_timestamp=1)
   driver.contexts[1] = context
   released = threading.Event()
@@ -705,12 +796,13 @@ def test_wait_timestamp_infinite_timeout_waits_for_setter(timeout, monkeypatch):
 
   monkeypatch.setattr(context.gpu, 'execute', execute)
   words = (ctypes.c_uint32 * 1)(0)
-  driver.pending_submissions = [KGSLSubmission(1, 1, ctypes.addressof(words), ctypes.sizeof(words))]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(words), ctypes.sizeof(words)))
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=timeout)
   result: list[BaseException | None] = []
 
   def wait_for_timestamp():
-    try: driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1)
+    try: file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait))
     except BaseException as error: result.append(error)
     else: result.append(None)
 
@@ -732,6 +824,7 @@ def test_wait_timestamp_infinite_timeout_waits_for_setter(timeout, monkeypatch):
 
 def test_wait_timestamp_returns_before_draining_already_retired_target(monkeypatch):
   driver = QCOMDriver()
+  file = KGSLFileDesc(1, driver)
   context = KGSLDrawContext(1, next_timestamp=1, completed_timestamp=1)
   driver.contexts[1] = context
   calls = []
@@ -742,11 +835,12 @@ def test_wait_timestamp_returns_before_draining_already_retired_target(monkeypat
 
   monkeypatch.setattr(context.gpu, 'execute', execute)
   words = (ctypes.c_uint32 * 1)(0)
-  driver.pending_submissions = [KGSLSubmission(1, 2, ctypes.addressof(words), ctypes.sizeof(words))]
+  driver._register_object(GPUObject(ctypes.sizeof(words), 1, ctypes.addressof(words)))
+  context.drawqueue.append(KGSLSubmission(2, ctypes.addressof(words), ctypes.sizeof(words)))
   wait = kgsl.struct_kgsl_device_waittimestamp_ctxtid(context_id=1, timestamp=1, timeout=1)
 
-  assert driver.kgsl_ioctl(_ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait), 1) == 0
-  assert calls == [] and driver.pending_submissions
+  assert file.ioctl(file.fd, _ioctl_request(kgsl.IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID), ctypes.addressof(wait)) == 0
+  assert calls == [] and context.drawqueue
 
 @pytest.mark.parametrize('error', [None, errno.ETIMEDOUT, errno.EIO])
 def test_qcom_wait_signal_uses_bounded_hcq2_fallback(error, monkeypatch):
@@ -788,23 +882,24 @@ def test_drain_preserves_blocked_submission():
           qreg.cp_wait_reg_mem_5(delay_loop_cycles=32))
   command_words = (ctypes.c_uint32 * (len(wait) + 3))(
     pkt7_hdr(mesa.CP_WAIT_REG_MEM, len(wait)), *wait, pkt4_hdr(0x200, 1), 7)
+  driver._register_object(GPUObject(ctypes.sizeof(command_words), 1, ctypes.addressof(command_words)))
   context.next_timestamp = 1
-  driver.pending_submissions.append(KGSLSubmission(
-    1, 1, ctypes.addressof(command_words), ctypes.sizeof(command_words)))
+  context.drawqueue.append(KGSLSubmission(1, ctypes.addressof(command_words), ctypes.sizeof(command_words)))
 
   driver._drain()
   assert context.completed_timestamp == 0
-  assert len(driver.pending_submissions) == 1
+  assert len(context.drawqueue) == 1
 
   value.value = 1
   driver._drain()
   assert context.completed_timestamp == 1
   assert context.gpu.registers[0x200] == 7
-  assert driver.pending_submissions == []
+  assert not context.drawqueue
 
-def test_drain_resumes_cross_context_wait_without_overtake_or_replay():
+@pytest.mark.parametrize('completed_timestamp', (0, 0xfffffffe))
+def test_drain_resumes_cross_context_wait_without_overtake_or_replay(completed_timestamp):
   driver = QCOMDriver()
-  driver.contexts[1] = first = KGSLDrawContext(1, next_timestamp=2)
+  driver.contexts[1] = first = KGSLDrawContext(1, next_timestamp=(completed_timestamp + 2) & 0xffffffff, completed_timestamp=completed_timestamp)
   driver.contexts[2] = second = KGSLDrawContext(1, next_timestamp=1)
 
   prefix = ctypes.c_uint32(0)
@@ -839,16 +934,19 @@ def test_drain_resumes_cross_context_wait_without_overtake_or_replay():
   first_buffer = (ctypes.c_uint32 * len(first_words))(*first_words)
   second_buffer = (ctypes.c_uint32 * len(second_words))(*second_words)
   signal_buffer = (ctypes.c_uint32 * len(signal_words))(*signal_words)
-  first_submission = KGSLSubmission(1, 1, ctypes.addressof(first_buffer), ctypes.sizeof(first_buffer))
-  second_submission = KGSLSubmission(1, 2, ctypes.addressof(second_buffer), ctypes.sizeof(second_buffer))
-  signal_submission = KGSLSubmission(2, 1, ctypes.addressof(signal_buffer), ctypes.sizeof(signal_buffer))
-  driver.pending_submissions = [first_submission, second_submission, signal_submission]
+  for buffer in (first_buffer, second_buffer, signal_buffer):
+    driver._register_object(GPUObject(ctypes.sizeof(buffer), 1, ctypes.addressof(buffer)))
+  first_submission = KGSLSubmission((completed_timestamp + 1) & 0xffffffff, ctypes.addressof(first_buffer), ctypes.sizeof(first_buffer))
+  second_submission = KGSLSubmission(first.next_timestamp, ctypes.addressof(second_buffer), ctypes.sizeof(second_buffer))
+  signal_submission = KGSLSubmission(1, ctypes.addressof(signal_buffer), ctypes.sizeof(signal_buffer))
+  first.drawqueue.extend((first_submission, second_submission))
+  second.drawqueue.append(signal_submission)
 
   driver._drain()
 
   assert (prefix.value, flag.value, order.value) == (2, 1, 2)
-  assert (first.completed_timestamp, second.completed_timestamp) == (2, 1)
-  assert driver.pending_submissions == []
+  assert (first.completed_timestamp, second.completed_timestamp) == (first.next_timestamp, 1)
+  assert not first.drawqueue and not second.drawqueue
 
 def test_draw_contexts_have_independent_gpu_state():
   first = KGSLDrawContext(1)

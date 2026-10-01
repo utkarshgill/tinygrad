@@ -1,24 +1,12 @@
 import ctypes
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from tinygrad.runtime.autogen import mesa
+from test.mockgpu.qcom import a6xx_constants as a6xx
 from test.mockgpu.qcom.emu import DEFAULT_LOCAL_MEMORY_BYTES, Shader, Dispatch, PrivateMemory, RegisterLayout
-
-_A6XX_INSTRUCTION_GROUP_BYTES = 16 * 8
-_A6XX_INSTRUCTION_GROUP_COUNT_MASK = (1 << 28) - 1
-_PM4_TYPE_MASK = 0xf0000000
-# A6xx system-value locations encode the unused r63.x component as 0xfc.
-_UNUSED_SYSTEM_VALUE = 0xfc
-_STATE_UNIT_BYTES = {
-  (mesa.SB6_CS_SHADER, mesa.ST6_SHADER): 128,
-  (mesa.SB6_CS_SHADER, mesa.ST6_CONSTANTS): 16,
-  (mesa.SB6_CS_SHADER, mesa.ST6_UAV): 64,
-  (mesa.SB6_CS_TEX, mesa.ST6_SHADER): 16,
-  (mesa.SB6_CS_TEX, mesa.ST6_CONSTANTS): 64,
-}
 
 @dataclass(frozen=True)
 class PM4Packet:
@@ -26,7 +14,9 @@ class PM4Packet:
   values: tuple[int, ...]
 
   @property
-  def packet_type(self) -> int: return self.header & _PM4_TYPE_MASK
+  def packet_type(self) -> int:
+    # freedreno_pm4.h: the upper four bits identify the packet type.
+    return self.header & 0xf0000000
 
   @property
   def target(self) -> int:
@@ -37,18 +27,16 @@ class PM4Packet:
 def _parity(value: int) -> int:
   return 1 ^ (value.bit_count() & 1)
 
-def decode_pm4(words: tuple[int, ...]) -> tuple[PM4Packet, ...]:
+def decode_pm4(words: tuple[int, ...], start: int = 0) -> Iterator[tuple[int, PM4Packet]]:
+  """Decode packets as reached, yielding their offsets in 32-bit command words."""
   # Mesa freedreno_pm4.h: pm4_pkt4_hdr / pm4_pkt7_hdr (bits high to low).
   # Type4: type[31:28], reg parity[27], reserved[26], register[25:8], count parity[7], count[6:0].
   # Type7: type[31:28], reserved[27:24], opcode parity[23], opcode[22:16], count parity[15], reserved[14], count[13:0].
-  if any(not 0 <= word <= 0xffffffff for word in words):
-    raise ValueError('PM4 words must be unsigned 32-bit integers')
-
-  packets: list[PM4Packet] = []
-  position = 0
+  if type(start) is not int or not 0 <= start <= len(words): raise ValueError(f'invalid PM4 word cursor {start}')
+  position = start
   while position < len(words):
     header = words[position]
-    position += 1
+    if not 0 <= header <= 0xffffffff: raise ValueError('PM4 words must be unsigned 32-bit integers')
 
     packet = PM4Packet(header, ())
     if packet.packet_type == mesa.CP_TYPE4_PKT:
@@ -66,15 +54,24 @@ def decode_pm4(words: tuple[int, ...]) -> tuple[PM4Packet, ...]:
       raise NotImplementedError(f'unsupported PM4 packet type {packet.packet_type:#x}')
 
     if header != expected: raise ValueError(f'invalid PM4 packet header {header:#x}')
-    end = position + count
+    end = position + 1 + count
     if end > len(words): raise ValueError('truncated PM4 packet')
-    packets.append(PM4Packet(header, words[position:end]))
+    values = words[position + 1:end]
+    if any(not 0 <= word <= 0xffffffff for word in values): raise ValueError('PM4 words must be unsigned 32-bit integers')
+    yield position, PM4Packet(header, values)
     position = end
-
-  return tuple(packets)
 
 
 class QCOMGPU:
+  # cffdec.c: CP_LOAD_STATE6 units are instruction groups, vec4 constants, samplers or descriptors.
+  _STATE_UNIT_BYTES = {
+    (mesa.SB6_CS_SHADER, mesa.ST6_SHADER): a6xx.A630_INSTRUCTION_GROUP_BYTES,
+    (mesa.SB6_CS_SHADER, mesa.ST6_CONSTANTS): 4 * ctypes.sizeof(ctypes.c_uint32),
+    (mesa.SB6_CS_SHADER, mesa.ST6_UAV): a6xx.FDL6_TEX_CONST_DWORDS * ctypes.sizeof(ctypes.c_uint32),
+    (mesa.SB6_CS_TEX, mesa.ST6_SHADER): a6xx.A6XX_TEX_SAMP_DWORDS * ctypes.sizeof(ctypes.c_uint32),
+    (mesa.SB6_CS_TEX, mesa.ST6_CONSTANTS): a6xx.FDL6_TEX_CONST_DWORDS * ctypes.sizeof(ctypes.c_uint32),
+  }
+
   def __init__(self, check_range: Callable[[int, int], object] | None = None,
                clock: Callable[[], float] | None = None):
     self.registers: dict[int, int] = {}
@@ -168,13 +165,13 @@ class QCOMGPU:
     # Check the load before touching memory.
     if destination_offset: raise NotImplementedError('CP_LOAD_STATE6_FRAG destination offset is not supported')
     if state_source != mesa.SS6_INDIRECT: raise NotImplementedError(f'unsupported A6xx state source {state_source}')
-    if state_key not in _STATE_UNIT_BYTES:
+    if state_key not in self._STATE_UNIT_BYTES:
       raise NotImplementedError(f'unsupported A6xx state block/type {state_block}/{state_type}')
     if unit_count == 0: raise ValueError('empty CP_LOAD_STATE6_FRAG state')
     if address_low & ~mesa.CP_LOAD_STATE6_1_EXT_SRC_ADDR__MASK:
       raise ValueError('unaligned CP_LOAD_STATE6_FRAG address')
     if source_address == 0: raise ValueError('null CP_LOAD_STATE6_FRAG address')
-    unit_bytes = _STATE_UNIT_BYTES[state_key]
+    unit_bytes = self._STATE_UNIT_BYTES[state_key]
     byte_count = unit_count * unit_bytes
     if self.check_range is not None: self.check_range(source_address, byte_count)
 
@@ -217,10 +214,8 @@ class QCOMGPU:
     return None
 
   def execute(self, words: tuple[int, ...], start: int = 0) -> int | None:
-    packets = decode_pm4(words)
-    if not 0 <= start <= len(packets): raise ValueError(f'invalid PM4 packet cursor {start}')
-    for position in range(start, len(packets)):
-      if self.execute_packet(packets[position]) is False: return position
+    for position, packet in decode_pm4(words, start):
+      if self.execute_packet(packet) is False: return position
     return None
 
   def local_size(self) -> tuple[int, int, int]:
@@ -246,6 +241,10 @@ class QCOMGPU:
     if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
     control = self.registers[mesa.REG_A6XX_SP_CS_CNTL_0]
     thread_size = (control & mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__MASK) >> mesa.A6XX_SP_CS_CNTL_0_THREADSIZE__SHIFT
+    wge = self.registers.get(mesa.REG_A6XX_SP_CS_WGE_CNTL, 0)
+    # a6xx.xml: scalar mode selects one lane, except when WGE THREADSIZE selects 128.
+    if wge & mesa.A6XX_SP_CS_WGE_CNTL_THREADSIZE_SCALAR and not wge & mesa.A6XX_SP_CS_WGE_CNTL_THREADSIZE__MASK:
+      raise NotImplementedError('THREADSIZE_SCALAR is not implemented')
     return RegisterLayout(128 if thread_size == mesa.THREAD128 else 64, mergedregs=bool(control & mesa.A6XX_SP_CS_CNTL_0_MERGEDREGS),
                           constant_demotion=bool(self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0) & mesa.A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE))
 
@@ -293,6 +292,12 @@ class QCOMGPU:
     if mesa.REG_A6XX_SP_CS_CONST_CONFIG_0 not in self.registers:
       raise ValueError('compute constant configuration is not set')
     value = self.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0]
+    workgroup_offset = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGOFFSETCONSTID__MASK) >> \
+      mesa.A6XX_SP_CS_CONST_CONFIG_0_WGOFFSETCONSTID__SHIFT
+    if workgroup_offset != a6xx.INVALID_REG: raise NotImplementedError('WGOFFSETCONSTID is not implemented')
+    wge = self.registers.get(mesa.REG_A6XX_SP_CS_WGE_CNTL, a6xx.INVALID_REG)
+    linear_local_id = (wge & mesa.A6XX_SP_CS_WGE_CNTL_LINEARLOCALIDREGID__MASK) >> mesa.A6XX_SP_CS_WGE_CNTL_LINEARLOCALIDREGID__SHIFT
+    if linear_local_id != a6xx.INVALID_REG: raise NotImplementedError('LINEARLOCALIDREGID is not implemented')
     local_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__MASK) >> \
       mesa.A6XX_SP_CS_CONST_CONFIG_0_LOCALIDREGID__SHIFT
     workgroup_id = (value & mesa.A6XX_SP_CS_CONST_CONFIG_0_WGIDCONSTID__MASK) >> \
@@ -301,9 +306,9 @@ class QCOMGPU:
       mesa.A6XX_SP_CS_CONST_CONFIG_0_WGSIZECONSTID__SHIFT
     for name, encoded in (('local', local_id), ('workgroup', workgroup_id)):
       if encoded % 4: raise ValueError(f'unaligned {name} identifier register {encoded:#x}')
-    return (None if local_id == _UNUSED_SYSTEM_VALUE else local_id // 4,
-            None if workgroup_id == _UNUSED_SYSTEM_VALUE else workgroup_id // 4,
-            None if workgroup_size == _UNUSED_SYSTEM_VALUE else workgroup_size)
+    return (None if local_id == a6xx.INVALID_REG else local_id // 4,
+            None if workgroup_id == a6xx.INVALID_REG else workgroup_id // 4,
+            None if workgroup_size == a6xx.INVALID_REG else workgroup_size)
 
   def shader_image(self) -> bytes:
     state_key = (mesa.SB6_CS_SHADER, mesa.ST6_SHADER)
@@ -311,9 +316,9 @@ class QCOMGPU:
     if mesa.REG_A6XX_SP_CS_INSTR_SIZE not in self.registers:
       raise ValueError('compute shader instruction size is not set')
     instruction_groups = self.registers[mesa.REG_A6XX_SP_CS_INSTR_SIZE]
-    if instruction_groups & ~_A6XX_INSTRUCTION_GROUP_COUNT_MASK:
+    if instruction_groups & ~a6xx.A6XX_SP_CS_INSTR_SIZE__MASK:
       raise ValueError('reserved compute shader instruction size bits are set')
     shader = self.loaded_state[state_key]
-    if len(shader) != instruction_groups * _A6XX_INSTRUCTION_GROUP_BYTES:
+    if len(shader) != instruction_groups * a6xx.A630_INSTRUCTION_GROUP_BYTES:
       raise ValueError('compute shader state size does not match instruction size')
     return shader

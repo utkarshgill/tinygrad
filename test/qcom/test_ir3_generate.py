@@ -98,7 +98,7 @@ def test_real_model_reproduces_shared_instruction_descriptions():
     assert not any(isinstance(node, ast.ClassDef) for node in ast.walk(ast.parse(content)))
   source = rendered['ir3_raw.py']
   classes = [node.name for node in ast.walk(ast.parse(Path(ir3_types.__file__).read_text())) if isinstance(node, ast.ClassDef)]
-  assert classes == ['FixedBitField', 'Operand', 'Source', 'Instruction']
+  assert classes == ['FixedBitField', 'OperandEncoding', 'SourceField', 'InstructionDescription']
   assert set(ir3_raw.INSTRUCTIONS) == {name for name in selected if not name.startswith('#')}
   assert len(ir3_raw.INSTRUCTIONS) == 218
   assert ir3_raw.INSTRUCTIONS['tcinv'].category == 5
@@ -108,7 +108,7 @@ def test_real_model_reproduces_shared_instruction_descriptions():
   assert ir3_raw.INSTRUCTIONS['add.f'].sources is ir3_raw.INSTRUCTIONS['mul.f'].sources
   assert ir3_raw.INSTRUCTIONS['add.f'].pattern != ir3_raw.INSTRUCTIONS['mul.f'].pattern
   assert ir3_raw.INSTRUCTIONS['add.f'].fields is not ir3_raw.INSTRUCTIONS['br'].fields
-  assert ir3_bitsets.INSTRUCTION_CAT2_2SRC.func is ir3_types.Instruction
+  assert ir3_bitsets.INSTRUCTION_CAT2_2SRC.func is ir3_types.InstructionDescription
   assert ir3_bitsets.INSTRUCTION_CAT2_2SRC.keywords['fields'] is ir3_raw.INSTRUCTIONS['add.f'].fields
   assert '# XML: #instruction-cat2-2src\nINSTRUCTION_CAT2_2SRC =' in rendered['ir3_bitsets.py']
   assert 'FixedBitField(63, 61, 0b010)' in source
@@ -278,10 +278,40 @@ def test_inverted_display_boolean_preserves_the_raw_bit(monkeypatch):
 
 def test_cat3_constant_and_immediate_share_bits_but_not_default_assertions():
   source = ir3_raw.INSTRUCTIONS['shrg'].sources[0]
-  assert ir3._decode_operand(0x17ff, source, {'IMMED_ENCODING': False}).value == ir3.IR3Register('c', 511, 3)
-  assert ir3._decode_operand(0x1fff, source, {'IMMED_ENCODING': True}).value == 4095
+  assert ir3._decode_operand(0x17ff, source, {'IMMED_ENCODING': False, 'SRC1_NEG': False}).value == ir3.IR3Register('c', 511, 3)
+  assert ir3._decode_operand(0x1fff, source, {'IMMED_ENCODING': True, 'SRC1_NEG': False}).value == 4095
   with pytest.raises(ValueError, match='constant source encoding'):
     ir3._decode_operand(0x1fff, source, {'IMMED_ENCODING': False})
+
+def test_move_operand_order_comes_from_encoder_maps():
+  isa = generate.fetch_isa()
+  swz = isa.bitsets['swz']
+  display = next(case for case in swz.cases if case.expr is None)
+  display.display = display.display.replace('{SRC0}', '{SWAP}').replace('{SRC1}', '{SRC0}').replace('{SWAP}', '{SRC1}')
+  records, _ = generate.collect_instructions(isa)
+  assert records['swz']['move'] == ir3_raw.INSTRUCTIONS['swz'].move
+  assert records['add.f']['fields']['DST'] == (32, 8, '#dst-gpr-cat2')
+  source = records['add.f']['sources'][0]
+  assert source['field'] == 'SRC1'
+  assert source['alternatives'][0]['value'] == (0, 11)
+  assert source['alternatives'][0]['pattern'] == ((13, 11, 0b100),)
+
+def test_branch_and_memory_decoding_do_not_depend_on_display_punctuation(monkeypatch):
+  isa = generate.fetch_isa()
+  before = generate.render(isa)
+  for bitset in generate._selected_bitsets(isa).values():
+    for case in bitset.cases:
+      if getattr(case, 'display', None) and (bitset.name.startswith('#instruction-cat0') or
+                                           bitset.name in ('ldg', 'stg', 'ldl', 'stl', 'ldp', 'stp')):
+        case.display = 'presentation changed'
+  assert generate.render(isa) == before
+  _install(isa, monkeypatch)
+  assert ir3.decode_ir3(bytes.fromhex('00008001000306c1'))[0].memory_space == 'local'
+
+def test_move_missing_encoder_mapping_fails_instead_of_guessing():
+  isa = generate.fetch_isa()
+  del isa.bitsets['swz'].encode.maps['SRC0']
+  with pytest.raises(ValueError, match='incomplete swz srcs mappings'): generate.collect_instructions(isa)
 
 
 @pytest.mark.parametrize('name', ['ir3_constants.py', 'ir3_bitsets.py', 'ir3_raw.py'])

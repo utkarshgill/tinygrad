@@ -3,9 +3,9 @@
 # Mesa 2ddb67c160f9c6e641b3848603b77a8945bea8da; A630. Instruction and field names are verbatim from XML.
 
 from test.mockgpu.qcom import ir3_bitsets as bitsets
-from test.mockgpu.qcom.ir3_types import FixedBitField, Instruction, Operand, Source
+from test.mockgpu.qcom.ir3_types import FixedBitField, InstructionDescription, OperandEncoding, SourceField
 
-INSTRUCTIONS: dict[str, Instruction] = {
+INSTRUCTIONS: dict[str, InstructionDescription] = {
   'absneg.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000110))),
   'absneg.s': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011010))),
   'add.f': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000000))),
@@ -63,7 +63,6 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'SS': (44, 1, 'bool'),
       'SY': (60, 1, 'bool'),
     },
-    branch=((), 'IMMED'),
   ),
   'brao': bitsets.INSTRUCTION_CAT0_BRANCH_2SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b001))),
   'brax': bitsets.INSTRUCTION_CAT0_BRANCH(
@@ -197,21 +196,21 @@ INSTRUCTIONS: dict[str, Instruction] = {
     move=((('SRC0', 0), ('SRC1', 0), ('SRC2', 0), ('SRC3', 0)), (('DST0', 0), ('DST0', 1), ('DST0', 2), ('DST0', 3))),
     names=((None, 'gat'),),
     sources=(
-      Source(field='SRC0', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC0', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC2', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC2', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC3', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC3', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -545,11 +544,10 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'SRC1_CONST': (lambda f: 0, 1, 'bool'),
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
-    memory=('g', True, 'DST', 'SRC1'),
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -569,13 +567,13 @@ INSTRUCTIONS: dict[str, Instruction] = {
     },
     assertions=(FixedBitField(11, 11, 0b0),),
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC2', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC2', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -594,17 +592,14 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
   'ldib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(53, 52, 0b10), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b000110))),
-  'ldl': bitsets.INSTRUCTION_CAT6_A3XX_LD(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00001), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1)),
-    memory=('l', True, 'DST', 'SRC'),
-  ),
+  'ldl': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00001), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
   'ldlv': bitsets.INSTRUCTION_CAT6_A3XX(
     pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11111), FixedBitField(23, 22, 0b11), FixedBitField(21, 14, 0b00000000), FixedBitField(0, 0, 0b0)),
     fields={
@@ -617,14 +612,8 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
   ),
-  'ldlw': bitsets.INSTRUCTION_CAT6_A3XX_LD(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1)),
-    memory=('l', True, 'DST', 'SRC'),
-  ),
-  'ldp': bitsets.INSTRUCTION_CAT6_A3XX_LD(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1)),
-    memory=('p', True, 'DST', 'SRC'),
-  ),
+  'ldlw': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
+  'ldp': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
   'log2': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000010))),
   'mad.f16': bitsets.INSTRUCTION_CAT3(
     pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0110), FixedBitField(13, 13, 0b0)),
@@ -720,9 +709,9 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
     sources=(
-      Source(field='SRC', bits=11, pattern=(),
-        repeat='SRC_R', negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC', bits=11, pattern=(),
+        repeat='SRC_R', negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -742,9 +731,9 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
     sources=(
-      Source(field='SRC', bits=32, pattern=(),
-        repeat='SRC_R', negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='uint', value=(0, 32), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC', bits=32, pattern=(),
+        repeat='SRC_R', negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='uint', value=(0, 32), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -1012,9 +1001,9 @@ INSTRUCTIONS: dict[str, Instruction] = {
     move=((('SRC0', 0), ('SRC0', 1), ('SRC0', 2), ('SRC0', 3)), (('DST0', 0), ('DST1', 0), ('DST2', 0), ('DST3', 0))),
     names=((None, 'sct'),),
     sources=(
-      Source(field='SRC0', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC0', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -1088,14 +1077,14 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC2', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC2', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -1131,9 +1120,9 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      Source(field='SRC', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -1152,15 +1141,14 @@ INSTRUCTIONS: dict[str, Instruction] = {
       'OFF': (lambda f: f['OFF_HI'] << 8 | f['OFF_LO'], 13, 'offset'),
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
-    memory=('g', False, 'SRC3', 'SRC1'),
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC3', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC3', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
@@ -1181,33 +1169,24 @@ INSTRUCTIONS: dict[str, Instruction] = {
     },
     assertions=(FixedBitField(11, 11, 0b0),),
     sources=(
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC2', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC2', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC3', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC3', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),
   'stib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(53, 52, 0b10), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b011101), FixedBitField(0, 0, 0b0))),
-  'stl': bitsets.INSTRUCTION_CAT6_A3XX_ST(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00100), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1)),
-    memory=('l', False, 'SRC', 'DST'),
-  ),
-  'stlw': bitsets.INSTRUCTION_CAT6_A3XX_ST(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01011), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1)),
-    memory=('l', False, 'SRC', 'DST'),
-  ),
-  'stp': bitsets.INSTRUCTION_CAT6_A3XX_ST(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00101), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b0)),
-    memory=('p', False, 'SRC', 'DST'),
-  ),
+  'stl': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00100), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1))),
+  'stlw': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01011), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1))),
+  'stp': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00101), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b0))),
   'sub.s': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010011))),
   'sub.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010010))),
   'swz': bitsets.INSTRUCTION_CAT1_MULTI(
@@ -1230,13 +1209,13 @@ INSTRUCTIONS: dict[str, Instruction] = {
     move=((('SRC0', 0), ('SRC1', 0)), (('DST0', 0), ('DST1', 0))),
     names=((None, 'swz'),),
     sources=(
-      Source(field='SRC0', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC0', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
-      Source(field='SRC1', bits=8, pattern=(),
-        repeat=None, negate=None, operands=(
-          Operand(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+      SourceField(field='SRC1', bits=8, pattern=(),
+        repeat=None, negate=None, alternatives=(
+          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
         )),
     ),
   ),

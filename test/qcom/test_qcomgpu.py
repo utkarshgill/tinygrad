@@ -7,18 +7,18 @@ import pytest
 from tinygrad.runtime.autogen import mesa
 from tinygrad.runtime.ops_qcom import QCOMComputeQueue, pkt4_hdr, pkt7_hdr, qreg
 from test.mockgpu.qcom.qcomgpu import PM4Packet, QCOMGPU, decode_pm4
-from test.mockgpu.qcom.emu import Shader, Dispatch, DispatchedWorkgroup, PrivateMemory, RegisterLayout
+from test.mockgpu.qcom.emu import Shader, Dispatch, IR3Program, PrivateMemory, RegisterLayout
 from test.mockgpu.qcom.ir3 import IR3Register
 
 
 def test_decode_register_write():
   words = (pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 2), 0x12345678, 0x9abcdef0)
-  assert decode_pm4(words) == (PM4Packet(words[0], (0x12345678, 0x9abcdef0)),)
+  assert list(decode_pm4(words)) == [(0, PM4Packet(words[0], (0x12345678, 0x9abcdef0)))]
 
 
 def test_decode_command():
   words = (pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0),)
-  assert decode_pm4(words) == (PM4Packet(words[0], ()),)
+  assert list(decode_pm4(words)) == [(0, PM4Packet(words[0], ()))]
 
 
 def test_decode_packet_sequence():
@@ -26,10 +26,8 @@ def test_decode_packet_sequence():
     pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 1), 1,
     pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
   )
-  assert decode_pm4(words) == (
-    PM4Packet(words[0], (1,)),
-    PM4Packet(words[2], (mesa.RM6_COMPUTE,)),
-  )
+  assert list(decode_pm4(words)) == [(0, PM4Packet(words[0], (1,))), (2, PM4Packet(words[2], (mesa.RM6_COMPUTE,)))]
+  assert list(decode_pm4(words, 2)) == [(2, PM4Packet(words[2], (mesa.RM6_COMPUTE,)))]
 
 def test_packet_header_context_disambiguates_register_and_opcode():
   same_integer = mesa.CP_SET_MARKER
@@ -44,20 +42,41 @@ def test_packet_header_context_disambiguates_register_and_opcode():
   assert gpu.registers[same_integer] == 0x12345678
   assert gpu.operation_mode == mesa.RM6_COMPUTE
 
-def test_wait_reg_mem_passes_or_returns_packet_cursor():
+def test_wait_reg_mem_resumes_at_word_cursor_without_replay():
   value = ctypes.c_uint32(4)
   wait = (qreg.cp_wait_reg_mem_0(function=mesa.WRITE_GE, poll=mesa.POLL_MEMORY),
           ctypes.addressof(value) & 0xffffffff, ctypes.addressof(value) >> 32,
           qreg.cp_wait_reg_mem_3(ref=5), qreg.cp_wait_reg_mem_4(mask=0xffffffff),
           qreg.cp_wait_reg_mem_5(delay_loop_cycles=32))
-  words = (pkt7_hdr(mesa.CP_WAIT_REG_MEM, len(wait)), *wait)
+  register = mesa.REG_A6XX_SP_UPDATE_CNTL
+  words = (pkt4_hdr(register, 1), 1, pkt7_hdr(mesa.CP_WAIT_REG_MEM, len(wait)), *wait, pkt4_hdr(register, 1), 2)
   checked: list[tuple[int, int]] = []
   gpu = QCOMGPU(check_range=lambda address, size: checked.append((address, size)))
 
-  assert gpu.execute(words) == 0
+  assert gpu.execute(words) == 2
+  assert gpu.registers[register] == 1
+  gpu.registers[register] = 9
+  assert gpu.execute(words, 2) == 2
+  assert gpu.registers[register] == 9
   value.value = 5
-  assert gpu.execute(words, 0) is None
-  assert checked == [(ctypes.addressof(value), 4)] * 2
+  assert gpu.execute(words, 2) is None
+  assert gpu.registers[register] == 2
+  assert gpu.execute(words, len(words)) is None
+  assert checked == [(ctypes.addressof(value), 4)] * 3
+
+def test_blocked_wait_does_not_decode_later_packet():
+  value = ctypes.c_uint32(0)
+  address = ctypes.addressof(value)
+  wait = (qreg.cp_wait_reg_mem_0(function=mesa.WRITE_GE, poll=mesa.POLL_MEMORY), address & 0xffffffff, address >> 32, 1, 0xffffffff, 32)
+  words = (pkt7_hdr(mesa.CP_WAIT_REG_MEM, len(wait)), *wait, pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0) ^ (1 << 23))
+  gpu = QCOMGPU()
+  assert gpu.execute(words) == 0
+  value.value = 1
+  with pytest.raises(ValueError, match='header'): gpu.execute(words)
+
+@pytest.mark.parametrize('start', (-1, 2, 0.5))
+def test_reject_invalid_word_cursor(start):
+  with pytest.raises(ValueError, match='word cursor'): QCOMGPU().execute((pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0),), start)
 
 def test_event_write_updates_signal_memory():
   signal = ctypes.c_uint32(0)
@@ -176,12 +195,12 @@ def test_wait_mem_writes_has_no_payload():
 
 def test_reject_truncated_packet():
   with pytest.raises(ValueError, match='truncated'):
-    decode_pm4((pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 2), 1))
+    list(decode_pm4((pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 2), 1)))
 
 
 def test_reject_bad_parity():
   with pytest.raises(ValueError, match='header'):
-    decode_pm4((pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0) ^ (1 << 23),))
+    list(decode_pm4((pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0) ^ (1 << 23),)))
 
 @pytest.mark.parametrize('header, bit', [
   (pkt4_hdr(0x200, 1), 7), (pkt4_hdr(0x200, 1), 27), (pkt4_hdr(0x200, 1), 26),
@@ -189,16 +208,16 @@ def test_reject_bad_parity():
   (pkt7_hdr(mesa.CP_SET_MARKER, 1), 14), (pkt7_hdr(mesa.CP_SET_MARKER, 1), 24),
 ])
 def test_reject_corrupt_header_bits(header, bit):
-  with pytest.raises(ValueError, match='header'): decode_pm4((header ^ (1 << bit), 0))
+  with pytest.raises(ValueError, match='header'): list(decode_pm4((header ^ (1 << bit), 0)))
 
 def test_register_packet_bounds():
   header = pkt4_hdr(0x3ffff, 1)
-  assert decode_pm4((header, 7)) == (PM4Packet(header, (7,)),)
-  with pytest.raises(ValueError, match='exceeds register space'): decode_pm4((pkt4_hdr(0x3ffff, 2), 7, 8))
-  with pytest.raises(ValueError, match='empty'): decode_pm4((pkt4_hdr(0x200, 0),))
+  assert list(decode_pm4((header, 7))) == [(0, PM4Packet(header, (7,)))]
+  with pytest.raises(ValueError, match='exceeds register space'): list(decode_pm4((pkt4_hdr(0x3ffff, 2), 7, 8)))
+  with pytest.raises(ValueError, match='empty'): list(decode_pm4((pkt4_hdr(0x200, 0),)))
 
 def test_reject_truncated_command_packet():
-  with pytest.raises(ValueError, match='truncated'): decode_pm4((pkt7_hdr(mesa.CP_SET_MARKER, 1),))
+  with pytest.raises(ValueError, match='truncated'): list(decode_pm4((pkt7_hdr(mesa.CP_SET_MARKER, 1),)))
 
 
 def test_register_write_updates_consecutive_registers():
@@ -219,12 +238,17 @@ def test_register_write_replaces_prior_value():
   assert gpu.registers[register] == 0
 
 
-def test_unsupported_command_has_no_effect():
+@pytest.mark.parametrize('tail,error,match', [
+  ((pkt7_hdr(mesa.CP_NOP, 0),), NotImplementedError, 'PM4 command'),
+  ((pkt7_hdr(mesa.CP_WAIT_FOR_IDLE, 0) ^ (1 << 23),), ValueError, 'header'),
+  ((pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 2), 7), ValueError, 'truncated'),
+  ((pkt4_hdr(mesa.REG_A6XX_SP_UPDATE_CNTL, 1), 1 << 32), ValueError, 'unsigned'),
+  ((-1,), ValueError, 'unsigned'),
+])
+def test_later_packet_fault_preserves_completed_packets(tail, error, match):
   gpu = QCOMGPU()
   register = mesa.REG_A6XX_SP_UPDATE_CNTL
-  words = (pkt4_hdr(register, 1), 1, pkt7_hdr(mesa.CP_NOP, 0))
-  with pytest.raises(NotImplementedError, match='PM4 command'):
-    gpu.execute(words)
+  with pytest.raises(error, match=match): gpu.execute((pkt4_hdr(register, 1), 1, *tail))
   assert gpu.registers[register] == 1
 
 
@@ -413,7 +437,7 @@ def test_execute_compute_shader(demotion, monkeypatch):
     pkt4_hdr(mesa.REG_A6XX_SP_CS_INSTR_SIZE, 1), 1,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CNTL_0, 1), qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CONST_CONFIG_0, 1),
-    qreg.a6xx_sp_cs_const_config_0(localidregid=12, wgidconstid=16, wgsizeconstid=20),
+    qreg.a6xx_sp_cs_const_config_0(localidregid=12, wgidconstid=16, wgsizeconstid=20, wgoffsetconstid=0xfc),
     pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 2, 3, 4,
   ))
   expected = Dispatch(
@@ -463,7 +487,7 @@ def test_execute_compute_carries_private_memory_registers(per_wave, monkeypatch)
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CNTL_0, 1), qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_INSTR_SIZE, 1), 1,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CONST_CONFIG_0, 1),
-    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc),
+    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc, wgoffsetconstid=0xfc),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_PVT_MEM_PARAM, 1),
     qreg.a6xx_sp_cs_pvt_mem_param(memsizeperitem=2),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_PVT_MEM_BASE, 2), base & 0xffffffff, base >> 32,
@@ -509,7 +533,7 @@ def test_pm4_private_bytes_are_visible_through_global_alias(per_wave):
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CNTL_0, 1), qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_INSTR_SIZE, 1), 1,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CONST_CONFIG_0, 1),
-    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc),
+    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc, wgoffsetconstid=0xfc),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_PVT_MEM_PARAM, 1), qreg.a6xx_sp_cs_pvt_mem_param(memsizeperitem=1),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_PVT_MEM_BASE, 2), private_base & 0xffffffff, private_base >> 32,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_PVT_MEM_SIZE, 1),
@@ -675,7 +699,7 @@ def test_qcom_gpu_drops_stale_constants_when_constant_state_is_disabled(monkeypa
     mesa.REG_A6XX_SP_CS_NDRANGE_0: qreg.a6xx_sp_cs_ndrange_0(kerneldim=3),
     mesa.REG_A6XX_SP_CS_CNTL_0: qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64),
     mesa.REG_A6XX_SP_CS_INSTR_SIZE: 1,
-    mesa.REG_A6XX_SP_CS_CONST_CONFIG_0: qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc),
+    mesa.REG_A6XX_SP_CS_CONST_CONFIG_0: qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc, wgoffsetconstid=0xfc),
     mesa.REG_A6XX_SP_CS_CONST_CONFIG: qreg.a6xx_sp_cs_const_config(constlen=1, enabled=True),
   })
   gpu.loaded_state[(mesa.SB6_CS_SHADER, mesa.ST6_SHADER)] = bytes(128)
@@ -719,45 +743,66 @@ def test_wave_size_requires_compute_control():
   with pytest.raises(ValueError, match='compute shader control'):
     QCOMGPU().register_layout()
 
+@pytest.mark.parametrize('thread_size', [mesa.THREAD64, mesa.THREAD128])
+def test_scalar_threadsize_is_rejected_unless_ignored_by_hardware(thread_size):
+  gpu = QCOMGPU()
+  gpu.registers[mesa.REG_A6XX_SP_CS_CNTL_0] = qreg.a6xx_sp_cs_cntl_0(threadsize=thread_size)
+  gpu.registers[mesa.REG_A6XX_SP_CS_WGE_CNTL] = qreg.a6xx_sp_cs_wge_cntl(threadsize=thread_size, threadsize_scalar=True)
+  if thread_size == mesa.THREAD64:
+    with pytest.raises(NotImplementedError, match='THREADSIZE_SCALAR'): gpu.register_layout()
+  else: assert gpu.register_layout().wave_size == 128
+
+@pytest.mark.parametrize('linear', [False, True])
+def test_unimplemented_system_value_outputs_fail_before_dispatch(monkeypatch, linear):
+  def unexpected(*args, **kwargs): raise AssertionError('unsupported system values reached dispatch')
+  monkeypatch.setattr(Dispatch, 'execute', unexpected)
+  gpu = QCOMGPU()
+  gpu.execute((pkt7_hdr(mesa.CP_SET_MARKER, 1), mesa.RM6_COMPUTE,
+               pkt4_hdr(mesa.REG_A6XX_SP_CS_CONST_CONFIG_0, 2),
+               qreg.a6xx_sp_cs_const_config_0(wgoffsetconstid=0xfc if linear else 0),
+               qreg.a6xx_sp_cs_wge_cntl(linearlocalidregid=0 if linear else 0xfc)))
+  with pytest.raises(NotImplementedError, match='LINEARLOCALIDREGID' if linear else 'WGOFFSETCONSTID'):
+    gpu.execute((pkt7_hdr(mesa.CP_EXEC_CS, 4), 0, 1, 1, 1))
+
 
 def test_local_id_register():
   gpu = QCOMGPU()
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=20)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=20, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (5, 0, 0)
 
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (None, 0, 0)
 
 
 def test_local_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=21)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(localidregid=21, wgoffsetconstid=0xfc)
   with pytest.raises(ValueError, match='unaligned local identifier register'):
     gpu.system_value_locations()
 
 
 def test_workgroup_id_register():
   gpu = QCOMGPU()
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=24)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=24, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (0, 6, 0)
 
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=0xfc)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=0xfc, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (0, None, 0)
 
 
 def test_workgroup_id_register_rejects_unaligned_encoding():
   gpu = QCOMGPU()
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=25)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgidconstid=25, wgoffsetconstid=0xfc)
   with pytest.raises(ValueError, match='unaligned workgroup identifier register'):
     gpu.system_value_locations()
 
 
 def test_workgroup_size_constant():
   gpu = QCOMGPU()
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=28)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=28, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (0, 0, 28)
 
-  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=0xfc)
+  gpu.registers[mesa.REG_A6XX_SP_CS_CONST_CONFIG_0] = qreg.a6xx_sp_cs_const_config_0(wgsizeconstid=0xfc, wgoffsetconstid=0xfc)
   assert gpu.system_value_locations() == (0, 0, None)
 
 def test_local_memory_size():
@@ -781,13 +826,13 @@ def test_pm4_constant_mode_reaches_native_execution(mergedregs, monkeypatch):
   shader = (ctypes.c_uint8 * 128).from_buffer_copy(code)
   constants = (ctypes.c_uint32 * 4)(0xabcd1234, 0xffff5678, 0, 0)
   observed = []
-  original_execute = DispatchedWorkgroup.execute
+  original_execute = IR3Program.execute
 
-  def execute_and_observe(workgroup, instructions):
-    original_execute(workgroup, instructions)
-    observed.append(workgroup.waves[0].read_register(IR3Register('hr', 0, 0), 0))
+  def execute_and_observe(program, workgroup):
+    original_execute(program, workgroup)
+    observed.append(workgroup.read_register(IR3Register('hr', 0, 0), 0))
 
-  monkeypatch.setattr(DispatchedWorkgroup, 'execute', execute_and_observe)
+  monkeypatch.setattr(IR3Program, 'execute', execute_and_observe)
 
   gpu = QCOMGPU()
   gpu.execute((
@@ -796,7 +841,7 @@ def test_pm4_constant_mode_reaches_native_execution(mergedregs, monkeypatch):
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CNTL_0, 1), qreg.a6xx_sp_cs_cntl_0(threadsize=mesa.THREAD64, mergedregs=mergedregs),
     pkt4_hdr(mesa.REG_A6XX_SP_CS_INSTR_SIZE, 1), 1,
     pkt4_hdr(mesa.REG_A6XX_SP_CS_CONST_CONFIG_0, 1),
-    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc),
+    qreg.a6xx_sp_cs_const_config_0(localidregid=0xfc, wgidconstid=0xfc, wgsizeconstid=0xfc, wgoffsetconstid=0xfc),
   ))
   for state_type, data in ((mesa.ST6_SHADER, shader), (mesa.ST6_CONSTANTS, constants)):
     address = ctypes.addressof(data)
