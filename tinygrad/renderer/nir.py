@@ -304,7 +304,6 @@ class IR3Renderer(NIRRenderer):
 
   def prerender(self, uops:list[UOp]):
     super().prerender(uops)
-    self.b.shader.contents.info.float_controls_execution_mode |= mesa.FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16
     self.texs:set[UOp] = set()
     self.img_idx = 0
     self.param_sz = functools.reduce(padded_idx, (u.element_size() if u.addrspace is AddrSpace.ALU else 8
