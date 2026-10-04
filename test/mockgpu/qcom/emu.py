@@ -8,7 +8,7 @@ from types import MappingProxyType
 from tinygrad import dtypes
 from tinygrad.device import Buffer
 from test.mockgpu.qcom.ir3 import IR3Instruction, IR3Register, decode_ir3, SHARED_REG_START, SHARED_REG_SIZE
-from test.mockgpu.qcom.instructions import prepare_instruction, compile_predicate_mask, InstructionRunner, CPUParameters, CPU_BUFFERS
+from test.mockgpu.qcom.instructions import prepare_instruction, compile_predicate_mask, InstructionRunner
 from test.mockgpu.qcom.ir3_constants import SPECIAL_REGISTERS
 
 DEFAULT_LOCAL_MEMORY_BYTES = 32 * 1024
@@ -93,9 +93,11 @@ class RegisterLayout:
     return bank, flat // 2 if packed else flat, (flat % 2) * 16 if packed else None
 
 @dataclass(frozen=True)
-class Shader:
-  code: bytes
+class Dispatch:
+  program: 'IR3Program'
   layout: RegisterLayout
+  workgroup_count: tuple[int, int, int]
+  local_size: tuple[int, int, int]
   constants: tuple[int, ...] = ()
   local_id_register: int | None = None
   workgroup_id_register: int | None = None
@@ -103,38 +105,16 @@ class Shader:
   local_memory_size: int = DEFAULT_LOCAL_MEMORY_BYTES
   private_memory: PrivateMemory | None = None
 
-@dataclass(frozen=True)
-class Dispatch:
-  shader: Shader
-  workgroup_count: tuple[int, int, int]
-  local_size: tuple[int, int, int]
-
-  @functools.cached_property
-  def program(self) -> 'IR3Program': return IR3Program.from_binary(self.shader.code)
-
-  @functools.cached_property
-  def constant_buf(self) -> Buffer:
-    dtype, count = self.shader.layout.buffer_specs(self.shader.layout.wave_size)['c']
-    buffer = Buffer('CPU', count, dtype).ensure_allocated()
-    raw = buffer.host.view(fmt='B').mv
-    raw[:] = bytes(raw.nbytes)
-    words = raw.cast('I')
-    for index, value in enumerate(self.shader.constants): words[index] = value & 0xffffffff
-    if self.shader.workgroup_size_constant is not None:
-      for offset, value in enumerate(self.local_size): words[self.shader.workgroup_size_constant + offset] = value & 0xffffffff
-    return buffer
-
   def execute(self, check_range=None) -> None:
     """Execute using the caller's range validator; the caller keeps mapped memory alive."""
-    program = self.program
     count_x, count_y, count_z = self.workgroup_count
     group_size = self.local_size[0] * self.local_size[1] * self.local_size[2]
     batch_size = max(1, min(count_x * count_y * count_z, _EXECUTION_BATCH_LANES // group_size,
-                           _EXECUTION_BATCH_LOCAL_BYTES // max(self.shader.local_memory_size, 1)))
-    if self.shader.private_memory is not None:
+                           _EXECUTION_BATCH_LOCAL_BYTES // max(self.local_memory_size, 1)))
+    if self.private_memory is not None:
       # Concurrent workgroups occupy disjoint physical private-memory wave slots on this SP.
-      waves_per_group = self.shader.layout.wave_count(group_size)
-      private = self.shader.private_memory
+      waves_per_group = self.layout.wave_count(group_size)
+      private = self.private_memory
       # Partial backings may only cover the lanes actually used by a single group.
       slots = _PRIVATE_WAVES if private.per_sp >= private.per_item * _PRIVATE_FIBERS * _PRIVATE_WAVES else 1
       batch_size = min(batch_size, max(1, slots // waves_per_group))
@@ -142,7 +122,7 @@ class Dispatch:
     groups = ((x, y, z) for z in range(count_z) for y in range(count_y) for x in range(count_x))
     while workgroup_ids := tuple(itertools.islice(groups, batch_size)):
       batch.initialize(workgroup_ids)
-      program.execute(batch)
+      self.program.execute(batch)
 
 class WaveControl:
   """Control flow for exactly one hardware wave, independent of register storage layout."""
@@ -204,43 +184,42 @@ class WorkgroupBatch:
   """Reusable registers, local memory and wave controls for complete workgroups."""
   def __init__(self, dispatch: Dispatch, group_capacity: int, check_range=None):
     if group_capacity < 1 or min(dispatch.local_size) < 1: raise ValueError('invalid workgroup batch dimensions')
-    shader = dispatch.shader
     x, y, z = dispatch.local_size
-    self.layout, self.group_size, self.group_capacity = shader.layout, x * y * z, group_capacity
+    self.layout, self.group_size, self.group_capacity = dispatch.layout, x * y * z, group_capacity
     lane_capacity = self.lane_capacity = self.group_size * group_capacity
-    self.local_memory_stride = max(shader.local_memory_size, 1)
+    self.local_memory_stride = max(dispatch.local_memory_size, 1)
     self.local_memory = Buffer('CPU', self.local_memory_stride * group_capacity, dtypes.uint8).ensure_allocated()
-    self.local_id_register, self.workgroup_id_register = shader.local_id_register, shader.workgroup_id_register
+    self.local_id_register, self.workgroup_id_register = dispatch.local_id_register, dispatch.workgroup_id_register
     self.local_ids = local_identifiers(dispatch.local_size, lane_capacity) if self.local_id_register is not None else None
     self.wave_capacity = self.wave_index(lane_capacity - 1) + 1
     self.check_range = check_range
-    self.private_memory = shader.private_memory
+    self.private_memory = dispatch.private_memory
 
-    # Borrow dispatch constants; allocate lane storage for this batch.
-    self.buffers = {kind: dispatch.constant_buf if kind == 'c' else Buffer('CPU', size, dtype).ensure_allocated()
+    self.buffers = {kind: Buffer('CPU', size, dtype).ensure_allocated()
                     for kind, (dtype, size) in self.layout.buffer_specs(lane_capacity, self.wave_capacity).items()}
 
     # Register views share storage, including packed full/half aliases.
     self._views = {kind: buffer.host.view(fmt=buffer.dtype.fmt).mv for kind, buffer in self.buffers.items()}
-    self._views['c'] = self._views['c'].toreadonly()
+    constants = self._views['c']
+    constants.cast('B')[:] = bytes(constants.nbytes)
+    for index, value in enumerate(dispatch.constants): constants[index] = value & 0xffffffff
+    if dispatch.workgroup_size_constant is not None:
+      for offset, value in enumerate(dispatch.local_size): constants[dispatch.workgroup_size_constant + offset] = value & 0xffffffff
+    self._views['c'] = constants.toreadonly()
     self._register_views: dict[tuple, memoryview] = {}
-    # Executor scratch uses the native interface's dtypes, sized to this batch; it is not hardware memory.
+    # One mapping owns native argument buffers; scratch views expose executor temporaries separately from registers.
     mask_bytes = (lane_capacity + 7) // 8
-    self._scratch_buffers = {name: Buffer('CPU', size, CPU_BUFFERS[name].dtype).ensure_allocated() for name, size in (
-      ('enabled', mask_bytes), ('addresses', lane_capacity), ('values', 4 * lane_capacity),
-      ('predicate_mask', mask_bytes), ('first_active', mask_bytes))}
-    scratch = {name: buffer.host.view(fmt=buffer.dtype.fmt).mv for name, buffer in self._scratch_buffers.items()}
-    self._enabled, self._addresses, self._values = scratch['enabled'], scratch['addresses'], scratch['values']
-    self._predicate_mask, self._first_active = scratch['predicate_mask'], scratch['first_active']
-    self._parameters = CPUParameters(lane_capacity=lane_capacity, group_size=self.group_size, wave_capacity=self.wave_capacity)
-    # Keep the Buffer owners above alive; these native pointers borrow their storage.
-    self._native_args = {name: ctypes.c_void_p(buffer._buf) for name, buffer in (self.buffers | self._scratch_buffers).items()}
-    self._native_args.update(parameters=ctypes.c_void_p(ctypes.addressof(self._parameters)), vmem=ctypes.c_void_p(0))
+    self.scratch: dict[str, memoryview] = {}
+    for name, dtype, size in (
+      ('enabled', dtypes.uint8, mask_bytes), ('addresses', dtypes.uint64, lane_capacity), ('values', dtypes.uint32, 4 * lane_capacity),
+      ('predicate_mask', dtypes.uint8, mask_bytes), ('first_active', dtypes.uint8, mask_bytes)):
+      self.buffers[name] = buffer = Buffer('CPU', size, dtype).ensure_allocated()
+      self.scratch[name] = buffer.host.view(fmt=dtype.fmt).mv
     self.reset_batch(group_capacity)
 
   def reset_batch(self, group_count: int):
     if not 1 <= group_count <= self.group_capacity: raise ValueError('workgroup count exceeds batch capacity')
-    self.fiber_count = self._parameters.fiber_count = group_count * self.group_size
+    self.fiber_count = group_count * self.group_size
     self.workgroups = tuple(tuple(WaveControl(min(self.wave_size, self.group_size - first), self.wave_size, group + first)
                                  for first in range(0, self.group_size, self.wave_size))
                             for group in range(0, self.fiber_count, self.group_size))
@@ -249,7 +228,8 @@ class WorkgroupBatch:
   def update_enabled(self):
     bits = self.enabled_bits
     if getattr(self, '_native_mask', None) != bits:
-      self._enabled[:] = bits.to_bytes(len(self._enabled), 'little')
+      mask = self.scratch['enabled']
+      mask[:] = bits.to_bytes(len(mask), 'little')
       self._native_mask = bits
 
   def update_first_active(self):
@@ -259,7 +239,8 @@ class WorkgroupBatch:
       for wave in self.waves:
         enabled = (bits >> wave.first) & ((1 << wave.fiber_count) - 1)
         first |= (enabled & -enabled) << wave.first
-      self._first_active[:] = first.to_bytes(len(self._first_active), 'little')
+      mask = self.scratch['first_active']
+      mask[:] = first.to_bytes(len(mask), 'little')
       self._first_active_key = bits
 
   @property
@@ -340,9 +321,8 @@ class WorkgroupBatch:
   def predicate_mask(self, register: IR3Register | int | float, negate: bool = False) -> int:
     if not isinstance(register, IR3Register) or register.kind != 'p': raise ValueError('branch requires a predicate register')
     _, component, _ = self.layout.location(register)
-    self._parameters.predicate_component = component
-    compile_predicate_mask()(self)
-    mask = int.from_bytes(self._predicate_mask[:(self.fiber_count + 7) // 8], 'little')
+    compile_predicate_mask(component)(self)
+    mask = int.from_bytes(self.scratch['predicate_mask'][:(self.fiber_count + 7) // 8], 'little')
     return mask ^ ((1 << self.fiber_count) - 1) if negate else mask
 
   def initialize(self, workgroup_ids: tuple[tuple[int, int, int], ...]) -> None:

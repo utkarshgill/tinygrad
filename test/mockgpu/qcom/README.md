@@ -14,8 +14,8 @@
 | `generate.py` | Pinned Mesa XML to those tables; not part of runtime execution |
 | `generate_a6xx.py` / `a6xx_constants.py` | Generate / store the command-register and state-size constants absent from Tinygrad's Mesa bindings |
 
-`Shader` packages code, register layout, constants, system-value locations and memory requirements.
-`Dispatch(shader, workgroup_count, local_size)` has immutable launch inputs; execution prepares its cached buffers and decoded program.
+`Dispatch(program, layout, workgroup_count, local_size)` holds immutable launch inputs, including constants, system-value locations and
+memory requirements. `IR3Program` owns reusable decoded instructions and runners; `WorkgroupBatch` owns the execution buffers.
 
 The mock does not replace the production QCOM compute queue, `submit`, or lowering rules at runtime. Start a QCOM-only process with `HCQ_RUNTIME_DEV=PYTHON` (interpreted host submission) or `HCQ_RUNTIME_DEV=CPU` (compiled host submission). Both call the actual ioctl ABI through upstream HCQ's native-call support. The mock replaces `libc.dll.ioctl` with one process-lifetime ctypes callback, handles QCOM descriptors, and forwards other descriptors to the saved native symbol. No instruction graph, request-buffer placement, or Python/CPU executor is patched. The host runtime is a global startup choice; neither choice replaces IR3 emulation or establishes support for AMD/NV mock doorbells.
 
@@ -52,8 +52,9 @@ QCOMDriver._drain -> KGSLDrawContext.execute -> QCOMGPU.execute -> execute_packe
     -> execute_control (wave state) or cached data-instruction runner (CPU buffers)
 ```
 
-`Dispatch` decodes its shader once through `IR3Program.from_binary -> decode_ir3` and pins the driver's mappings throughout execution;
-owners of borrowed host memory must keep its backing alive. For each batch, dispatch calls `WorkgroupBatch.initialize` to load
+`QCOMGPU` obtains a cached program through `IR3Program.from_binary -> decode_ir3` and passes it directly to `Dispatch`.
+The driver pins its mappings throughout execution; owners of borrowed host memory must keep its backing alive.
+For each batch, dispatch calls `WorkgroupBatch.initialize` to load
 launch IDs and reset wave control and local memory, then calls `IR3Program.execute`. The batch does not execute programs.
 Sequential workgroups use the same path with capacity one; the last partial batch needs no separate execution branch.
 
@@ -68,7 +69,8 @@ The executor derives that selection from the current active/predication masks on
 are explicitly unsupported; they do not silently become per-lane writes. Launch workgroup IDs initialize shared storage once per wave.
 The instruction operand array holds those resolved cells and shifts in order, without labels or a second register-packing calculation.
 `WorkgroupBatch` allocates registers, local memory and executor scratch directly from a `Dispatch` and a host batch capacity.
-It borrows the dispatch's read-only constants; there is no separate batch configuration. `WaveControl` owns one hardware wave's PC, predicates and pending joins;
+It fills its constant bank once from the launch snapshot, then exposes a read-only view. Workgroups within one execution reuse that bank;
+separate executions allocate separate banks. There is no separate batch configuration. `WaveControl` owns one hardware wave's PC, predicates and pending joins;
 execution keeps one such control record per wave, including partial waves at each workgroup boundary.
 A partial final batch changes the live group count through `reset_batch`, without changing its capacity, register views or hardware layout.
 The executor reads only `WorkgroupBatch.enabled_bits`, the combined active/predication masks of the currently runnable waves.
@@ -100,6 +102,8 @@ Synthetic execution tests may supply decoded operands/fields without a binary wo
 field such as `SRC1`. Its `alternatives` are `OperandEncoding` descriptions: different ways that one field can represent a register,
 constant or immediate. The decoder selects one matching alternative and produces one `IR3Source`, not a list of alternative values.
 These description types are our representation of Mesa's XML, not additional hardware components. XML names and opcode spellings stay unchanged.
+The generator resolves fixed bits and assertions into `mask`/`match` integers and validates them before emitting the tables.
+Runtime descriptions are plain records; they do not reconstruct bit patterns during initialization.
 
 Operand roles are interpreted once during decoding. A store's address may occupy the XML field `DST`, but is a read operand in `srcs`.
 Loads put their register result in `dsts`. The executor derives access width from `TYPE` during preparation, without a memory-operand container.
@@ -125,26 +129,28 @@ Volatile accesses preserve that rounding through CPU compilation. This adds a me
 scratch accesses. CPU:CLANG and CPU:LLVM are validated; other CPU renderers are not yet verified.
 Special functions retain Tinygrad's ordinary CPU approximations. Their results are not bit-identical to the former private renderers,
 and are not validated as bit-exact A630 special-function results.
+`instructions.py` starts with instruction dispatch and the ALU, move and memory semantics, followed by address checks and CPU compilation support.
 `_Ctx.compile` retains the compiled function and an instruction operand
 snapshot; `_compile` translates the compiler's argument slots to names once, and `_run_native` selects the current batch's pointers by those names.
 Native functions receive execution storage only, not a PC or program length; a function can perform one stage within an instruction.
-There are no per-instruction/per-batch binding objects. `CPU_BUFFERS` defines the sole argument order and `WorkgroupBatch` supplies named pointers:
-execution parameters, instruction operands, full/merged registers, separate half registers, predicates, constants, enabled mask,
-addresses, values, predicate output, host memory, shared registers and first-active selection. The unused separate-half buffer is null in merged mode.
-Instruction operands are never mutated during execution. `CPUParameters` names the batch-owned counts, strides and predicate component;
-compiled parameter reads use the offsets from this same ctypes structure.
+There are no per-instruction/per-batch binding objects. `CPU_BUFFERS` declares buffer slots; unused buffers, including separate halves in
+merged mode, are omitted from the compiled call. `CPU_SCALARS` declares counts and strides after those slots. The compiler's `ProgramInfo`
+supplies their argument order once. The runner reads current values and uses the standard CPU program call. `WorkgroupBatch.buffers` owns
+the named register and scratch buffers; `scratch` exposes typed views of executor temporaries. The batch allocates storage with concrete sizes
+and dtypes, independently of the compiler's symbolic parameter declarations. Runners bind buffers by name and read the current scalar values.
+Each runner retains its immutable operand snapshot.
 Addresses, values and packed masks are executor scratch, not additional GPU memory spaces. Python retains wave scheduling, barriers, faults
 and ownership checks. Instructions are not fused into whole shaders.
 The `HCQ_RUNTIME_DEV` host submission choice remains independent of this CPU instruction execution.
 
-PM4 validation and execution share `PM4Packet` header decoding. KGSL allocation and user mapping share object registration; both free ioctls share object removal and range-cache invalidation. Private memory validates and returns its physical offset in one call. Different packet types, memory layouts and ioctl contracts retain their distinct semantics.
+`decode_pm4` walks packet boundaries and validates payload words; `_decode_pm4_header` owns header fields, parity and register-range checks. Execution receives the decoded type, target and payload in `PM4Packet`. KGSL allocation and user mapping share object registration; both free ioctls share object removal and range-cache invalidation. Private memory validates and returns its physical offset in one call. Different packet types, memory layouts and ioctl contracts retain their distinct semantics.
 
 Registers retain packed half/full aliases. Floating-point operations round at source precision before destination conversion; multiply-add rounds the product separately. Moves snapshot all source values before committing destinations. Memory instructions check every active lane and snapshot reads before any write, while repeated instructions commit each repeat in order. Errors leave the PC at the failing instruction and preserve earlier completed effects.
 
 The executor has no NumPy dependency. CPU buffers hold registers, and typed memoryviews expose the same bytes for inspection and launch setup.
 Native functions read a packed enabled-lane mask. `active_lanes()` supplies cached immutable indices for Python-side address validation.
-Predicate reads use one shared CPU function and the same fixed interface to pack all live `p` register values, independently of the enabled mask.
-Each batch owns its parameters and scratch output; no predicate values are cached. The saved `predt`/`predf` filter and per-wave
+Predicate readers are cached per component and pack all live `p` register values, independently of the enabled mask.
+Each batch owns its scratch output; no predicate values are cached. The saved `predt`/`predf` filter and per-wave
 execution mask remain separate from that scratch output.
 `_Ctx.source` reads raw operand bits after width conversion and modifiers; ALU handlers explicitly interpret floating-point values.
 Bit-valued temporaries preserve required half rounding through CPU compilation. Move and memory builders explicitly finish any source
@@ -159,7 +165,10 @@ otherwise each active lane is checked separately. Only the driver caches mapping
 and shader execution, preventing free/close from removing mappings during native calls. Standalone dispatch callers retain their own backing
 memory; dispatch and instruction execution do not acquire mapping locks or copy the driver's mapping table.
 
-Run the submission regressions with `python -m pytest test/mockgpu/qcom/test_ioctl.py test/qcom/test_qcomdriver.py -q -n12`.
+Run the end-to-end regressions with `python -m pytest test/mockgpu/qcom/test_e2e.py -q -n12`.
+They use the real QCOM device, compiler, submission, decoder and execution path with both host runtimes; no queue or executor is replaced.
+Checks cover changing JIT inputs, interleaved kernels and reductions, FP16 rounding and overflow, and a training step against NumPy results.
+These are functional mock regressions, not complete ISA coverage or measurements from physical A630 hardware.
 
 Run one stock MNIST training step with `PYTHONPATH=. HCQ_RUNTIME_DEV=PYTHON DEV='MOCK+QCOM:IR3;CPU:CLANG' STEPS=1 BS=1 python examples/beautiful_mnist.py`.
 Use `HCQ_RUNTIME_DEV=CPU` to run the same submission through the compiled host runtime. `BS=1` is a small correctness check; omit it for the example's default batch size.

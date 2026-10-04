@@ -3,58 +3,59 @@
 # Mesa 2ddb67c160f9c6e641b3848603b77a8945bea8da; A630. Instruction and field names are verbatim from XML.
 
 from test.mockgpu.qcom import ir3_bitsets as bitsets
-from test.mockgpu.qcom.ir3_types import FixedBitField, InstructionDescription, OperandEncoding, SourceField
+from test.mockgpu.qcom.ir3_types import InstructionDescription, OperandEncoding, SourceField
 
 INSTRUCTIONS: dict[str, InstructionDescription] = {
-  'absneg.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000110))),
-  'absneg.s': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011010))),
-  'add.f': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000000))),
-  'add.s': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010001))),
-  'add.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010000))),
-  'and.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011100))),
-  'andg': bitsets.INSTRUCTION_CAT3_ALT(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1100), FixedBitField(13, 13, 0b1))),
-  'ashr.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111000))),
-  'atomic.add': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10000), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.and': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11000), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.b.add': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010000), FixedBitField(5, 4, 0b00))),
-  'atomic.b.and': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b011000), FixedBitField(5, 4, 0b00))),
-  'atomic.b.cmpxchg': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010101), FixedBitField(5, 4, 0b00))),
-  'atomic.b.max': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010111), FixedBitField(5, 4, 0b00))),
-  'atomic.b.min': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010110), FixedBitField(5, 4, 0b00))),
-  'atomic.b.or': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b011001), FixedBitField(5, 4, 0b00))),
-  'atomic.b.sub': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010001), FixedBitField(5, 4, 0b00))),
-  'atomic.b.xchg': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b010010), FixedBitField(5, 4, 0b00))),
-  'atomic.b.xor': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(23, 23, 0b0), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b011010), FixedBitField(5, 4, 0b00))),
-  'atomic.cmpxchg': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10101), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.dec': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10100), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.add': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10000), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.and': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11000), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.cmpxchg': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10101), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.dec': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10100), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.inc': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10011), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.max': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10111), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.min': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10110), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.or': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11001), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.sub': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10001), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.xchg': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10010), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.g.xor': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11010), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.inc': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10011), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.max': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10111), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.min': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10110), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.or': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11001), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.sub': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10001), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.xchg': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b10010), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'atomic.xor': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11010), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(48, 41, 0b00000000), FixedBitField(8, 1, 0b00000000), FixedBitField(0, 0, 0b1))),
-  'ball': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b101))),
-  'bany': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b100))),
-  'bar': bitsets.INSTRUCTION_CAT7_BARRIER(pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0000), FixedBitField(49, 49, 0b1))),
-  'bary.f': bitsets.INSTRUCTION_CAT2_2SRC_INPUT(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111001), FixedBitField(50, 50, 0b0))),
-  'bfrev.b': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110011))),
-  'bkt': bitsets.INSTRUCTION_CAT0_IMMED(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0000), FixedBitField(49, 49, 0b1))),
-  'br': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b000))),
-  'braa': bitsets.INSTRUCTION_CAT0_BRANCH_2SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b010))),
+  'absneg.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x40c0000000000000),
+  'absneg.s': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4340000000000000),
+  'add.f': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4000000000000000),
+  'add.s': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4220000000000000),
+  'add.u': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4200000000000000),
+  'and.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4380000000000000),
+  'andg': bitsets.INSTRUCTION_CAT3_ALT(mask=0xe780000000002000, match=0x6600000000002000),
+  'ashr.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4700000000000000),
+  'atomic.add': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc400000000000001),
+  'atomic.and': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc600000000000001),
+  'atomic.b.add': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000640000),
+  'atomic.b.and': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000660000),
+  'atomic.b.cmpxchg': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000654000),
+  'atomic.b.max': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc03000000065c000),
+  'atomic.b.min': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000658000),
+  'atomic.b.or': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000664000),
+  'atomic.b.sub': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000644000),
+  'atomic.b.xchg': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000648000),
+  'atomic.b.xor': bitsets.INSTRUCTION_CAT6_A6XX_IBO_ATOMIC(mask=0xe7f0000000ffc030, match=0xc030000000668000),
+  'atomic.cmpxchg': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc540000000000001),
+  'atomic.dec': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC(mask=0xe7f1fe00000001ff, match=0xc500000000000001),
+  'atomic.g.add': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc410000000000001),
+  'atomic.g.and': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc610000000000001),
+  'atomic.g.cmpxchg': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc550000000000001),
+  'atomic.g.dec': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc510000000000001),
+  'atomic.g.inc': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc4d0000000000001),
+  'atomic.g.max': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc5d0000000000001),
+  'atomic.g.min': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc590000000000001),
+  'atomic.g.or': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc650000000000001),
+  'atomic.g.sub': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc450000000000001),
+  'atomic.g.xchg': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc490000000000001),
+  'atomic.g.xor': bitsets.INSTRUCTION_CAT6_A6XX_ATOMIC_GLOBAL(mask=0xe7f1fe00000001ff, match=0xc690000000000001),
+  'atomic.inc': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_1SRC(mask=0xe7f1fe00000001ff, match=0xc4c0000000000001),
+  'atomic.max': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc5c0000000000001),
+  'atomic.min': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc580000000000001),
+  'atomic.or': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc640000000000001),
+  'atomic.sub': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc440000000000001),
+  'atomic.xchg': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc480000000000001),
+  'atomic.xor': bitsets.INSTRUCTION_CAT6_A3XX_ATOMIC_2SRC(mask=0xe7f1fe00000001ff, match=0xc680000000000001),
+  'ball': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(mask=0xe78200e000000000, match=0x8000a000000000),
+  'bany': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(mask=0xe78200e000000000, match=0x80008000000000),
+  'bar': bitsets.INSTRUCTION_CAT7_BARRIER(mask=0xe782000000000000, match=0xe002000000000000),
+  'bary.f': bitsets.INSTRUCTION_CAT2_2SRC_INPUT(mask=0xe7e4000000000000, match=0x4720000000000000),
+  'bfrev.b': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4660000000000000),
+  'bkt': bitsets.INSTRUCTION_CAT0_IMMED(mask=0xe782000000000000, match=0x2000000000000),
+  'br': bitsets.INSTRUCTION_CAT0_BRANCH_1SRC(mask=0xe78200e000000000, match=0x80000000000000),
+  'braa': bitsets.INSTRUCTION_CAT0_BRANCH_2SRC(mask=0xe78200e000000000, match=0x80004000000000),
   'brac': bitsets.INSTRUCTION_CAT0_BRANCH(
-    pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b011)),
+    mask=0xe78200e000000000,
+    match=0x80006000000000,
     fields={
       **bitsets.INSTRUCTION_CAT0_BRANCH.keywords["fields"],
       'INDEX': (32, 5, 'uint'),
@@ -64,9 +65,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'SY': (60, 1, 'bool'),
     },
   ),
-  'brao': bitsets.INSTRUCTION_CAT0_BRANCH_2SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b001))),
+  'brao': bitsets.INSTRUCTION_CAT0_BRANCH_2SRC(mask=0xe78200e000000000, match=0x80002000000000),
   'brax': bitsets.INSTRUCTION_CAT0_BRANCH(
-    pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b0), FixedBitField(39, 37, 0b110)),
+    mask=0xe78200e000000000,
+    match=0x8000c000000000,
     fields={
       **bitsets.INSTRUCTION_CAT0_BRANCH.keywords["fields"],
       'JP': (59, 1, 'bool'),
@@ -75,22 +77,23 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'SY': (60, 1, 'bool'),
     },
   ),
-  'brcst.active': bitsets.INSTRUCTION_CAT5_BRCST(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 53, 0b111110), FixedBitField(50, 50, 0b0), FixedBitField(18, 18, 0b0))),
-  'call': bitsets.INSTRUCTION_CAT0_IMMED(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0011), FixedBitField(49, 49, 0b0))),
-  'cbits.b': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111101))),
-  'ceil.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b001010))),
-  'chmask': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1001), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'chsh': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1010), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'clz.b': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110101))),
-  'clz.s': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110100))),
-  'cmps.f': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000101))),
-  'cmps.s': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010101))),
-  'cmps.u': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010100))),
-  'cmpv.f': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000111))),
-  'cmpv.s': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b100010))),
-  'cmpv.u': bitsets.INSTRUCTION_CAT2_2SRC_COND(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b100001))),
+  'brcst.active': bitsets.INSTRUCTION_CAT5_BRCST(mask=0xe7e4000000040000, match=0xa7c0000000000000),
+  'call': bitsets.INSTRUCTION_CAT0_IMMED(mask=0xe782000000000000, match=0x180000000000000),
+  'cbits.b': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x47a0000000000000),
+  'ceil.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4140000000000000),
+  'chmask': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x480000000000000),
+  'chsh': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x500000000000000),
+  'clz.b': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x46a0000000000000),
+  'clz.s': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4680000000000000),
+  'cmps.f': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x40a0000000000000),
+  'cmps.s': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x42a0000000000000),
+  'cmps.u': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x4280000000000000),
+  'cmpv.f': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x40e0000000000000),
+  'cmpv.s': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x4440000000000000),
+  'cmpv.u': bitsets.INSTRUCTION_CAT2_2SRC_COND(mask=0xe7e0000000000000, match=0x4420000000000000),
   'conv': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01000)),
+    mask=0xe7c0000000000000,
+    match=0xa200000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -102,7 +105,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'convm': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01001)),
+    mask=0xe7c0000000000000,
+    match=0xa240000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -113,15 +117,16 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'cos': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000101))),
-  'cut': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1000), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'dccln': bitsets.INSTRUCTION_CAT7_DATA(pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0100), FixedBitField(52, 52, 0b0))),
-  'dcflu': bitsets.INSTRUCTION_CAT7_DATA(pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0110), FixedBitField(52, 52, 0b0))),
-  'dcinv': bitsets.INSTRUCTION_CAT7_DATA(pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0101), FixedBitField(52, 52, 0b0))),
-  'dp2acc': bitsets.INSTRUCTION_CAT3_DP(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1101), FixedBitField(46, 46, 0b0), FixedBitField(13, 13, 0b1))),
-  'dp4acc': bitsets.INSTRUCTION_CAT3_DP(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1101), FixedBitField(46, 46, 0b1), FixedBitField(13, 13, 0b1))),
+  'cos': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x80a0000000000000),
+  'cut': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x400000000000000),
+  'dccln': bitsets.INSTRUCTION_CAT7_DATA(mask=0xe790000000000000, match=0xe200000000000000),
+  'dcflu': bitsets.INSTRUCTION_CAT7_DATA(mask=0xe790000000000000, match=0xe300000000000000),
+  'dcinv': bitsets.INSTRUCTION_CAT7_DATA(mask=0xe790000000000000, match=0xe280000000000000),
+  'dp2acc': bitsets.INSTRUCTION_CAT3_DP(mask=0xe780400000002000, match=0x6680000000002000),
+  'dp4acc': bitsets.INSTRUCTION_CAT3_DP(mask=0xe780400000002000, match=0x6680400000002000),
   'dsx': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01110)),
+    mask=0xe7c0000000000000,
+    match=0xa380000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -133,7 +138,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'dsxpp.1': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b11000)),
+    mask=0xe7c0000000000000,
+    match=0xa600000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -145,7 +151,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'dsy': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01111)),
+    mask=0xe7c0000000000000,
+    match=0xa3c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -157,7 +164,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'dsypp.1': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b11001)),
+    mask=0xe7c0000000000000,
+    match=0xa640000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -168,15 +176,16 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'emit': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0111), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'end': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0110), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'exp2': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000011))),
-  'fence': bitsets.INSTRUCTION_CAT7_BARRIER(pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0001), FixedBitField(49, 49, 0b1))),
-  'flat.b': bitsets.INSTRUCTION_CAT2_2SRC_INPUT(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111001), FixedBitField(50, 50, 0b1))),
-  'floor.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b001001))),
-  'flow_rev': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1011), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
+  'emit': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x380000000000000),
+  'end': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x300000000000000),
+  'exp2': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8060000000000000),
+  'fence': bitsets.INSTRUCTION_CAT7_BARRIER(mask=0xe782000000000000, match=0xe082000000000000),
+  'flat.b': bitsets.INSTRUCTION_CAT2_2SRC_INPUT(mask=0xe7e4000000000000, match=0x4724000000000000),
+  'floor.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4120000000000000),
+  'flow_rev': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x580000000000000),
   'gat': bitsets.INSTRUCTION_CAT1_MULTI(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b10), FixedBitField(54, 53, 0b00), FixedBitField(49, 49, 0b0), FixedBitField(43, 43, 0b0), FixedBitField(41, 40, 0b01)),
+    mask=0xe6620b0000000000,
+    match=0x2400010000000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MULTI.keywords["fields"],
       'DST_TYPE': (46, 3, '#type'),
@@ -196,26 +205,27 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     move=((('SRC0', 0), ('SRC1', 0), ('SRC2', 0), ('SRC3', 0)), (('DST0', 0), ('DST0', 1), ('DST0', 2), ('DST0', 3))),
     names=((None, 'gat'),),
     sources=(
-      SourceField(field='SRC0', bits=8, pattern=(),
+      SourceField(field='SRC0', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC2', bits=8, pattern=(),
+      SourceField(field='SRC2', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC3', bits=8, pattern=(),
+      SourceField(field='SRC3', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'gather4a': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10011)),
+    mask=0xe7c0000000000000,
+    match=0xa4c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -227,7 +237,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'gather4b': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10010)),
+    mask=0xe7c0000000000000,
+    match=0xa480000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -239,7 +250,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'gather4g': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10001)),
+    mask=0xe7c0000000000000,
+    match=0xa440000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -251,7 +263,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'gather4r': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10000)),
+    mask=0xe7c0000000000000,
+    match=0xa400000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -262,9 +275,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'getbit.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111011))),
+  'getbit.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4760000000000000),
   'getbuf': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01011)),
+    mask=0xe7c0000000000000,
+    match=0xa2c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -275,9 +289,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'getfiberid': bitsets.INSTRUCTION_CAT6_A6XX(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b1), FixedBitField(40, 40, 0b0), FixedBitField(23, 22, 0b11), FixedBitField(19, 14, 0b100110), FixedBitField(5, 4, 0b00), FixedBitField(0, 0, 0b0))),
+  'getfiberid': bitsets.INSTRUCTION_CAT6_A6XX(mask=0xe7e0010000cfc031, match=0xc020000000c98000),
   'getinfo': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01101)),
+    mask=0xe7c0000000000000,
+    match=0xa340000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -288,9 +303,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'getlast': bitsets.INSTRUCTION_CAT0(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0100), FixedBitField(49, 49, 0b1))),
+  'getlast': bitsets.INSTRUCTION_CAT0(mask=0xe782000000000000, match=0x202000000000000),
   'getlod': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00111)),
+    mask=0xe7c0000000000000,
+    match=0xa1c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -301,9 +317,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'getone': bitsets.INSTRUCTION_CAT0_IMMED(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0101), FixedBitField(49, 49, 0b1))),
+  'getone': bitsets.INSTRUCTION_CAT0_IMMED(mask=0xe782000000000000, match=0x282000000000000),
   'getpos': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01100)),
+    mask=0xe7c0000000000000,
+    match=0xa300000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -315,7 +332,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'getsize': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b01010)),
+    mask=0xe7c0000000000000,
+    match=0xa280000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -326,13 +344,14 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'getspid': bitsets.INSTRUCTION_CAT6_A6XX(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b1), FixedBitField(40, 40, 0b0), FixedBitField(22, 22, 0b1), FixedBitField(19, 14, 0b100100), FixedBitField(5, 4, 0b00), FixedBitField(0, 0, 0b0))),
-  'getwid': bitsets.INSTRUCTION_CAT6_A6XX(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b1), FixedBitField(40, 40, 0b0), FixedBitField(22, 22, 0b1), FixedBitField(19, 14, 0b100101), FixedBitField(5, 4, 0b00), FixedBitField(0, 0, 0b0))),
-  'hexp2': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b001011))),
-  'hlog2': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b001010))),
-  'hrsq': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b001001))),
+  'getspid': bitsets.INSTRUCTION_CAT6_A6XX(mask=0xe7e00100004fc031, match=0xc020000000490000),
+  'getwid': bitsets.INSTRUCTION_CAT6_A6XX(mask=0xe7e00100004fc031, match=0xc020000000494000),
+  'hexp2': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8160000000000000),
+  'hlog2': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8140000000000000),
+  'hrsq': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8120000000000000),
   'icinv': bitsets.INSTRUCTION_CAT7(
-    pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0011)),
+    mask=0xe780000000000000,
+    match=0xe180000000000000,
     fields={
       'JP': (59, 1, 'bool'),
       'SS': (44, 1, 'bool'),
@@ -340,7 +359,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'img_bindless': bitsets.INSTRUCTION_CAT5_TEX_BASE(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 52, 0b1110101), FixedBitField(18, 18, 0b0)),
+    mask=0xe7f0000000040000,
+    match=0xa750000000000000,
     fields={
       '3D': (48, 1, 'bool'),
       'A': (49, 1, 'bool'),
@@ -374,7 +394,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'img_bindless.hof': bitsets.INSTRUCTION_CAT5_TEX_BASE(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 52, 0b1110100), FixedBitField(50, 50, 0b0), FixedBitField(18, 18, 0b0)),
+    mask=0xe7f4000000040000,
+    match=0xa740000000000000,
     fields={
       '3D': (48, 1, 'bool'),
       'A': (49, 1, 'bool'),
@@ -407,7 +428,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'img_bindless.pcmn': bitsets.INSTRUCTION_CAT5_TEX_BASE(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 52, 0b1110100), FixedBitField(50, 50, 0b1), FixedBitField(18, 18, 0b0)),
+    mask=0xe7f4000000040000,
+    match=0xa744000000000000,
     fields={
       '3D': (48, 1, 'bool'),
       'A': (49, 1, 'bool'),
@@ -440,7 +462,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'isam': bitsets.INSTRUCTION_CAT5_TEX_BASE(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00000)),
+    mask=0xe7c0000000000000,
+    match=0xa000000000000000,
     fields={
       '1D': (18, 1, 'bool_inv'),
       '3D': (48, 1, 'bool'),
@@ -473,7 +496,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'isaml': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00001)),
+    mask=0xe7c0000000000000,
+    match=0xa040000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -485,7 +509,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'isamm': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00010)),
+    mask=0xe7c0000000000000,
+    match=0xa080000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -496,10 +521,11 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'jump': bitsets.INSTRUCTION_CAT0_IMMED(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0010), FixedBitField(49, 49, 0b0))),
-  'kill': bitsets.INSTRUCTION_CAT0_1SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0101), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 32, 0b00000))),
+  'jump': bitsets.INSTRUCTION_CAT0_IMMED(mask=0xe782000000000000, match=0x100000000000000),
+  'kill': bitsets.INSTRUCTION_CAT0_1SRC(mask=0xe782e0ff00000000, match=0x280000000000000),
   'ldc': bitsets.CAT6_LDC_COMMON(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b10), FixedBitField(50, 49, 0b11), FixedBitField(40, 40, 0b0), FixedBitField(22, 22, 0b1), FixedBitField(19, 14, 0b011110), FixedBitField(5, 4, 0b00)),
+    mask=0xe7f60100004fc030,
+    match=0xc026000000478000,
     fields={
       **bitsets.CAT6_LDC_COMMON.keywords["fields"],
       'DST': (32, 8, '#reg-gpr'),
@@ -517,7 +543,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'ldc.k': bitsets.CAT6_LDC_COMMON(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b11), FixedBitField(50, 49, 0b11), FixedBitField(40, 40, 0b0), FixedBitField(22, 22, 0b1), FixedBitField(19, 14, 0b011110), FixedBitField(5, 4, 0b00)),
+    mask=0xe7f60100004fc030,
+    match=0xc036000000478000,
     fields={
       **bitsets.CAT6_LDC_COMMON.keywords["fields"],
       'JP': (59, 1, 'bool'),
@@ -533,7 +560,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'ldg': bitsets.INSTRUCTION_CAT6_LDG(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b00), FixedBitField(31, 30, 0b00), FixedBitField(23, 23, 0b1), FixedBitField(22, 22, 0b0), FixedBitField(0, 0, 0b1)),
+    mask=0xe7f00000c0c00001,
+    match=0xc000000000800001,
     fields={
       **bitsets.INSTRUCTION_CAT6_LDG.keywords["fields"],
       'OFF': (1, 13, 'offset'),
@@ -545,14 +573,15 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'ldg.a': bitsets.INSTRUCTION_CAT6_LDG(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 52, 0b00), FixedBitField(31, 30, 0b00), FixedBitField(23, 23, 0b1), FixedBitField(22, 22, 0b1), FixedBitField(0, 0, 0b1)),
+    mask=0xe7f00000c0c00001,
+    match=0xc000000000c00001,
     fields={
       **bitsets.INSTRUCTION_CAT6_LDG.keywords["fields"],
       'OFF': (9, 2, 'uoffset'),
@@ -565,20 +594,22 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'SRC1_CONST': (lambda f: 0, 1, 'bool'),
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
-    assertions=(FixedBitField(11, 11, 0b0),),
+    assertion_mask=0x800,
+    assertion_match=0x0,
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC2', bits=8, pattern=(),
+      SourceField(field='SRC2', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'ldg.k': bitsets.INSTRUCTION_CAT6_A3XX(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(22, 22, 0b0), FixedBitField(0, 0, 0b1)),
+    mask=0xe7f0000000400001,
+    match=0xc010000000000001,
     fields={
       'DST': (32, 9, '#const-dst'),
       'JP': (59, 1, 'bool'),
@@ -592,16 +623,17 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
-  'ldib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(53, 52, 0b10), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b000110))),
-  'ldl': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00001), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
+  'ldib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(mask=0xe0300000007fc000, match=0xc020000000618000),
+  'ldl': bitsets.INSTRUCTION_CAT6_A3XX_LD(mask=0xe7c0000000800001, match=0xc040000000800001),
   'ldlv': bitsets.INSTRUCTION_CAT6_A3XX(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11111), FixedBitField(23, 22, 0b11), FixedBitField(21, 14, 0b00000000), FixedBitField(0, 0, 0b0)),
+    mask=0xe7c0000000ffc001,
+    match=0xc7c0000000c00000,
     fields={
       'DST': (32, 8, '#reg-gpr'),
       'JP': (59, 1, 'bool'),
@@ -612,11 +644,12 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
   ),
-  'ldlw': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
-  'ldp': bitsets.INSTRUCTION_CAT6_A3XX_LD(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00010), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b1))),
-  'log2': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000010))),
+  'ldlw': bitsets.INSTRUCTION_CAT6_A3XX_LD(mask=0xe7c0000000800001, match=0xc280000000800001),
+  'ldp': bitsets.INSTRUCTION_CAT6_A3XX_LD(mask=0xe7c0000000800001, match=0xc080000000800001),
+  'log2': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8040000000000000),
   'mad.f16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0110), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6300000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -625,7 +658,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mad.f32': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0111), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6380000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -634,7 +668,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mad.s16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0010), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6100000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -643,7 +678,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mad.s24': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0101), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6280000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -652,7 +688,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mad.u16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0000), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6000000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -661,7 +698,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mad.u24': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0100), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6200000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -670,7 +708,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'madsh.m16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0011), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6180000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -679,7 +718,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'madsh.u16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b0001), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6080000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -687,15 +727,16 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'DST_HALF': (lambda f: f['FULL'] == f['DST_CONV'] and f['DST'] <= 247, 1, 'bool'),
     },
   ),
-  'max.f': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000010))),
-  'max.s': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011001))),
-  'max.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011000))),
-  'mgen.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111010))),
-  'min.f': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000001))),
-  'min.s': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010111))),
-  'min.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010110))),
+  'max.f': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4040000000000000),
+  'max.s': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4320000000000000),
+  'max.u': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4300000000000000),
+  'mgen.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4740000000000000),
+  'min.f': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4020000000000000),
+  'min.s': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x42e0000000000000),
+  'min.u': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x42c0000000000000),
   'mov-const': bitsets.INSTRUCTION_CAT1_MOV(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b01), FixedBitField(31, 11, 0b000000000000000000000)),
+    mask=0xe6600000fffff800,
+    match=0x2020000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MOV.keywords["fields"],
       'SRC': (0, 11, '#cat1-const-src'),
@@ -709,15 +750,16 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC', bits=11, pattern=(),
+      SourceField(field='SRC', bits=11, mask=0x0, match=0x0,
         repeat='SRC_R', negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='const', value=(2, 9), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
-  'mov-gpr': bitsets.INSTRUCTION_CAT1_MOV_GPR(pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b00), FixedBitField(31, 11, 0b000000000000000000000), FixedBitField(9, 8, 0b00))),
+  'mov-gpr': bitsets.INSTRUCTION_CAT1_MOV_GPR(mask=0xe6600000fffffb00, match=0x2000000000000000),
   'mov-immed': bitsets.INSTRUCTION_CAT1_MOV(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b10)),
+    mask=0xe660000000000000,
+    match=0x2040000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MOV.keywords["fields"],
       'SRC': (0, 32, '#cat1-immed-src'),
@@ -731,14 +773,15 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC', bits=32, pattern=(),
+      SourceField(field='SRC', bits=32, mask=0x0, match=0x0,
         repeat='SRC_R', negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='uint', value=(0, 32), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='uint', value=(0, 32), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'mov-relconst': bitsets.INSTRUCTION_CAT1_RELATIVE(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b00), FixedBitField(31, 12, 0b00000000000000000000), FixedBitField(11, 11, 0b1), FixedBitField(10, 10, 0b1)),
+    mask=0xe6600000fffffc00,
+    match=0x2000000000000c00,
     fields={
       **bitsets.INSTRUCTION_CAT1_RELATIVE.keywords["fields"],
       'SRC': (0, 10, '#cat1-relative-const-src'),
@@ -753,7 +796,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'mov-relgpr': bitsets.INSTRUCTION_CAT1_RELATIVE(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b00), FixedBitField(31, 12, 0b00000000000000000000), FixedBitField(11, 11, 0b1), FixedBitField(10, 10, 0b0)),
+    mask=0xe6600000fffffc00,
+    match=0x2000000000000800,
     fields={
       **bitsets.INSTRUCTION_CAT1_RELATIVE.keywords["fields"],
       'SRC': (0, 10, '#cat1-relative-gpr-src'),
@@ -767,9 +811,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
   ),
-  'movmsk': bitsets.INSTRUCTION_CAT1(pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b11), FixedBitField(54, 53, 0b00), FixedBitField(52, 50, 0b011), FixedBitField(48, 46, 0b011), FixedBitField(43, 43, 0b0), FixedBitField(31, 0, 0b00000000000000000000000000000000))),
+  'movmsk': bitsets.INSTRUCTION_CAT1(mask=0xe67dc800ffffffff, match=0x260cc00000000000),
   'movs-a0': bitsets.INSTRUCTION_CAT1_MOVS(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b00), FixedBitField(31, 31, 0b1), FixedBitField(30, 30, 0b1), FixedBitField(29, 23, 0b0000000), FixedBitField(22, 11, 0b000000000000), FixedBitField(9, 8, 0b00)),
+    mask=0xe6600000fffffb00,
+    match=0x20000000c0000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MOVS.keywords["fields"],
       'JP': (59, 1, 'bool'),
@@ -788,7 +833,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'movs-immed': bitsets.INSTRUCTION_CAT1_MOVS(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b00), FixedBitField(54, 53, 0b00), FixedBitField(31, 31, 0b1), FixedBitField(30, 30, 0b0), FixedBitField(22, 11, 0b000000000000), FixedBitField(9, 8, 0b00)),
+    mask=0xe6600000c07ffb00,
+    match=0x2000000080000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MOVS.keywords["fields"],
       'INVOCATION': (23, 7, 'uint'),
@@ -807,25 +853,26 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'U': (lambda f: f['SRC_R'], 1, 'bool'),
     },
   ),
-  'msad': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111111))),
-  'mul.f': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000011))),
-  'mul.s24': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110001))),
-  'mul.u24': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110000))),
-  'mull.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110010))),
-  'nop': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0000), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'not.b': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011110))),
-  'or.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011101))),
-  'prede': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1111), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b1), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'predf': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1110), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b1), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'predt': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1101), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b1), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'quad_shuffle.brcst': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 53, 0b111111), FixedBitField(50, 50, 0b0), FixedBitField(20, 19, 0b00), FixedBitField(18, 18, 0b0))),
-  'quad_shuffle.diag': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 53, 0b111111), FixedBitField(50, 50, 0b0), FixedBitField(20, 19, 0b11), FixedBitField(18, 18, 0b0))),
-  'quad_shuffle.horiz': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 53, 0b111111), FixedBitField(50, 50, 0b0), FixedBitField(20, 19, 0b01), FixedBitField(18, 18, 0b0))),
-  'quad_shuffle.vert': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 53, 0b111111), FixedBitField(50, 50, 0b0), FixedBitField(20, 19, 0b10), FixedBitField(18, 18, 0b0))),
-  'rcp': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000000))),
-  'resbase': bitsets.INSTRUCTION_CAT6_A6XX_IBO_1SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b1), FixedBitField(40, 40, 0b0), FixedBitField(23, 20, 0b0110), FixedBitField(19, 14, 0b001100), FixedBitField(5, 4, 0b00), FixedBitField(0, 0, 0b0))),
+  'msad': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x47e0000000000000),
+  'mul.f': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4060000000000000),
+  'mul.s24': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4620000000000000),
+  'mul.u24': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4600000000000000),
+  'mull.u': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4640000000000000),
+  'nop': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x0),
+  'not.b': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x43c0000000000000),
+  'or.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x43a0000000000000),
+  'prede': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x782000000000000),
+  'predf': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x702000000000000),
+  'predt': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x682000000000000),
+  'quad_shuffle.brcst': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(mask=0xe7e40000001c0000, match=0xa7e0000000000000),
+  'quad_shuffle.diag': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(mask=0xe7e40000001c0000, match=0xa7e0000000180000),
+  'quad_shuffle.horiz': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(mask=0xe7e40000001c0000, match=0xa7e0000000080000),
+  'quad_shuffle.vert': bitsets.INSTRUCTION_CAT5_QUAD_SHUFFLE(mask=0xe7e40000001c0000, match=0xa7e0000000100000),
+  'rcp': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8000000000000000),
+  'resbase': bitsets.INSTRUCTION_CAT6_A6XX_IBO_1SRC(mask=0xe7e0010000ffc031, match=0xc020000000630000),
   'resinfo': bitsets.INSTRUCTION_CAT6_A3XX(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01111), FixedBitField(40, 40, 0b0), FixedBitField(23, 14, 0b0000000000)),
+    mask=0xe7c0010000ffc000,
+    match=0xc3c0000000000000,
     fields={
       'DST': (32, 8, '#reg-gpr'),
       'D_MINUS_ONE': (9, 2, 'uint'),
@@ -837,10 +884,11 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
   ),
-  'resinfo.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_1SRC(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00000), FixedBitField(53, 53, 0b1), FixedBitField(40, 40, 0b0), FixedBitField(23, 20, 0b0110), FixedBitField(19, 14, 0b001111), FixedBitField(5, 4, 0b00), FixedBitField(0, 0, 0b0))),
-  'ret': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0100), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b0), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
+  'resinfo.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_1SRC(mask=0xe7e0010000ffc031, match=0xc02000000063c000),
+  'ret': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x200000000000000),
   'rgetinfo': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b11011)),
+    mask=0xe7c0000000000000,
+    match=0xa6c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -852,7 +900,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'rgetpos': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b11010)),
+    mask=0xe7c0000000000000,
+    match=0xa680000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 0, 1, 'bool'),
@@ -863,11 +912,12 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'RCK': (lambda f: f['TYPE'] == 7, 1, 'bool'),
     },
   ),
-  'rndaz.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b001100))),
-  'rndne.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b001011))),
-  'rsq': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000001))),
+  'rndaz.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4180000000000000),
+  'rndne.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4160000000000000),
+  'rsq': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8020000000000000),
   'sad.s16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1110), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6700000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -876,7 +926,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sad.s32': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1111), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6780000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -885,7 +936,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sam': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00011)),
+    mask=0xe7c0000000000000,
+    match=0xa0c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -897,7 +949,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samb': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00100)),
+    mask=0xe7c0000000000000,
+    match=0xa100000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -909,7 +962,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samgp0': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10100)),
+    mask=0xe7c0000000000000,
+    match=0xa500000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -921,7 +975,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samgp1': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10101)),
+    mask=0xe7c0000000000000,
+    match=0xa540000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -933,7 +988,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samgp2': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10110)),
+    mask=0xe7c0000000000000,
+    match=0xa580000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -945,7 +1001,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samgp3': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b10111)),
+    mask=0xe7c0000000000000,
+    match=0xa5c0000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -957,7 +1014,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'samgq': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00110)),
+    mask=0xe7c0000000000000,
+    match=0xa180000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -969,7 +1027,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'saml': bitsets.INSTRUCTION_CAT5_TEX(
-    pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b00101)),
+    mask=0xe7c0000000000000,
+    match=0xa140000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT5_TEX.keywords["fields"],
       'HAS_SAMP': (lambda f: 1, 1, 'bool'),
@@ -981,7 +1040,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sct': bitsets.INSTRUCTION_CAT1_MULTI(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b10), FixedBitField(54, 53, 0b00), FixedBitField(49, 49, 0b0), FixedBitField(43, 43, 0b0), FixedBitField(41, 40, 0b10)),
+    mask=0xe6620b0000000000,
+    match=0x2400020000000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MULTI.keywords["fields"],
       'DST1': (8, 8, '#cat1-multi-dst'),
@@ -1001,14 +1061,15 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     move=((('SRC0', 0), ('SRC0', 1), ('SRC0', 2), ('SRC0', 3)), (('DST0', 0), ('DST1', 0), ('DST2', 0), ('DST3', 0))),
     names=((None, 'sct'),),
     sources=(
-      SourceField(field='SRC0', bits=8, pattern=(),
+      SourceField(field='SRC0', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'sel.b16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1000), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6400000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -1017,7 +1078,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sel.b32': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1001), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6480000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -1026,7 +1088,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sel.f16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1100), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6600000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -1035,7 +1098,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sel.f32': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1101), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6680000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -1044,7 +1108,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sel.s16': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1010), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6500000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 0, 1, 'bool'),
@@ -1053,7 +1118,8 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     },
   ),
   'sel.s32': bitsets.INSTRUCTION_CAT3(
-    pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1011), FixedBitField(13, 13, 0b0)),
+    mask=0xe780000000002000,
+    match=0x6580000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT3.keywords["fields"],
       'FULL': (lambda f: 1, 1, 'bool'),
@@ -1061,10 +1127,11 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'DST_HALF': (lambda f: f['FULL'] == f['DST_CONV'] and f['DST'] <= 247, 1, 'bool'),
     },
   ),
-  'setrm': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111100))),
-  'shb': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b111110))),
+  'setrm': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4780000000000000),
+  'shb': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x47c0000000000000),
   'shfl': bitsets.INSTRUCTION_CAT6_A3XX(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11011), FixedBitField(53, 52, 0b10), FixedBitField(22, 9, 0b00000000000000), FixedBitField(0, 0, 0b0)),
+    mask=0xe7f00000007ffe01,
+    match=0xc6e0000000000000,
     fields={
       'DST': (32, 8, '#reg-gpr'),
       'JP': (59, 1, 'bool'),
@@ -1077,29 +1144,30 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC2', bits=8, pattern=(),
+      SourceField(field='SRC2', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion=()),
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition='SRC_IM', kind='uint', value=(0, 8), component=(0, 0), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
-  'shl.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110110))),
-  'shlg': bitsets.INSTRUCTION_CAT3_ALT(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1011), FixedBitField(13, 13, 0b1))),
-  'shlm': bitsets.INSTRUCTION_CAT3_ALT(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1001), FixedBitField(13, 13, 0b1))),
-  'shpe': bitsets.INSTRUCTION_CAT0_0SRC(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b1000), FixedBitField(54, 52, 0b000), FixedBitField(49, 49, 0b1), FixedBitField(47, 45, 0b000), FixedBitField(39, 37, 0b000), FixedBitField(36, 35, 0b00))),
-  'shps': bitsets.INSTRUCTION_CAT0_IMMED(pattern=(FixedBitField(63, 61, 0b000), FixedBitField(58, 55, 0b0111), FixedBitField(49, 49, 0b1))),
-  'shr.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b110111))),
-  'shrg': bitsets.INSTRUCTION_CAT3_ALT(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1010), FixedBitField(13, 13, 0b1))),
-  'shrm': bitsets.INSTRUCTION_CAT3_ALT(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1000), FixedBitField(13, 13, 0b1))),
-  'sign.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b000100))),
-  'sin': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000100))),
+  'shl.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x46c0000000000000),
+  'shlg': bitsets.INSTRUCTION_CAT3_ALT(mask=0xe780000000002000, match=0x6580000000002000),
+  'shlm': bitsets.INSTRUCTION_CAT3_ALT(mask=0xe780000000002000, match=0x6480000000002000),
+  'shpe': bitsets.INSTRUCTION_CAT0_0SRC(mask=0xe7f2e0f800000000, match=0x402000000000000),
+  'shps': bitsets.INSTRUCTION_CAT0_IMMED(mask=0xe782000000000000, match=0x382000000000000),
+  'shr.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x46e0000000000000),
+  'shrg': bitsets.INSTRUCTION_CAT3_ALT(mask=0xe780000000002000, match=0x6500000000002000),
+  'shrm': bitsets.INSTRUCTION_CAT3_ALT(mask=0xe780000000002000, match=0x6400000000002000),
+  'sign.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x4080000000000000),
+  'sin': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x8080000000000000),
   'sleep': bitsets.INSTRUCTION_CAT7(
-    pattern=(FixedBitField(63, 61, 0b111), FixedBitField(58, 55, 0b0010)),
+    mask=0xe780000000000000,
+    match=0xe100000000000000,
     fields={
       'DURATION': (51, 1, '#sleep-duration'),
       'JP': (59, 1, 'bool'),
@@ -1107,9 +1175,10 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'SY': (60, 1, 'bool'),
     },
   ),
-  'sqrt': bitsets.INSTRUCTION_CAT4(pattern=(FixedBitField(63, 61, 0b100), FixedBitField(58, 53, 0b000110))),
+  'sqrt': bitsets.INSTRUCTION_CAT4(mask=0xe7e0000000000000, match=0x80c0000000000000),
   'stc': bitsets.INSTRUCTION_CAT6_A3XX(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b11100), FixedBitField(23, 23, 0b1), FixedBitField(22, 14, 0b000000000)),
+    mask=0xe7c0000000ffc000,
+    match=0xc700000000800000,
     fields={
       'DST': (32, 9, '#const-dst'),
       'JP': (59, 1, 'bool'),
@@ -1120,14 +1189,15 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC', bits=8, pattern=(),
+      SourceField(field='SRC', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'stg': bitsets.INSTRUCTION_CAT6_STG(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00011), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b0), FixedBitField(31, 30, 0b00), FixedBitField(23, 23, 0b1)),
+    mask=0xe7f00000c0800000,
+    match=0xc0c0000000800000,
     fields={
       **bitsets.INSTRUCTION_CAT6_STG.keywords["fields"],
       'OFF_HI': (9, 5, 'int'),
@@ -1142,18 +1212,19 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC3', bits=8, pattern=(),
+      SourceField(field='SRC3', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
   'stg.a': bitsets.INSTRUCTION_CAT6_STG(
-    pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00011), FixedBitField(53, 53, 0b0), FixedBitField(52, 52, 0b1), FixedBitField(31, 30, 0b00), FixedBitField(23, 23, 0b1)),
+    mask=0xe7f00000c0800000,
+    match=0xc0d0000000800000,
     fields={
       **bitsets.INSTRUCTION_CAT6_STG.keywords["fields"],
       'OFF': (9, 2, 'uoffset'),
@@ -1167,30 +1238,32 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
       'SRC1_CONST': (lambda f: 0, 1, 'bool'),
       'TYPE_HALF': (lambda f: f['TYPE'] == 0 or f['TYPE'] == 2 or f['TYPE'] == 4 or (f['TYPE'] == 6), 1, 'bool'),
     },
-    assertions=(FixedBitField(11, 11, 0b0),),
+    assertion_mask=0x800,
+    assertion_match=0x0,
     sources=(
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC2', bits=8, pattern=(),
+      SourceField(field='SRC2', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC3', bits=8, pattern=(),
+      SourceField(field='SRC3', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
-  'stib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(53, 52, 0b10), FixedBitField(22, 20, 0b110), FixedBitField(19, 14, 0b011101), FixedBitField(0, 0, 0b0))),
-  'stl': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00100), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1))),
-  'stlw': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b01011), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1))),
-  'stp': bitsets.INSTRUCTION_CAT6_A3XX_ST(pattern=(FixedBitField(63, 61, 0b110), FixedBitField(58, 54, 0b00101), FixedBitField(40, 40, 0b1), FixedBitField(23, 23, 0b1), FixedBitField(0, 0, 0b0))),
-  'sub.s': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010011))),
-  'sub.u': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b010010))),
+  'stib.b': bitsets.INSTRUCTION_CAT6_A6XX_IBO_LOAD_STORE(mask=0xe0300000007fc001, match=0xc020000000674000),
+  'stl': bitsets.INSTRUCTION_CAT6_A3XX_ST(mask=0xe7c0010000800000, match=0xc100010000800000),
+  'stlw': bitsets.INSTRUCTION_CAT6_A3XX_ST(mask=0xe7c0010000800000, match=0xc2c0010000800000),
+  'stp': bitsets.INSTRUCTION_CAT6_A3XX_ST(mask=0xe7c0010000800001, match=0xc140010000800000),
+  'sub.s': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4260000000000000),
+  'sub.u': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x4240000000000000),
   'swz': bitsets.INSTRUCTION_CAT1_MULTI(
-    pattern=(FixedBitField(63, 61, 0b001), FixedBitField(58, 57, 0b10), FixedBitField(54, 53, 0b00), FixedBitField(49, 49, 0b0), FixedBitField(43, 43, 0b0), FixedBitField(41, 40, 0b00), FixedBitField(31, 24, 0b00000000)),
+    mask=0xe6620b00ff000000,
+    match=0x2400000000000000,
     fields={
       **bitsets.INSTRUCTION_CAT1_MULTI.keywords["fields"],
       'DST1': (16, 8, '#cat1-multi-dst'),
@@ -1209,21 +1282,21 @@ INSTRUCTIONS: dict[str, InstructionDescription] = {
     move=((('SRC0', 0), ('SRC1', 0)), (('DST0', 0), ('DST1', 0))),
     names=((None, 'swz'),),
     sources=(
-      SourceField(field='SRC0', bits=8, pattern=(),
+      SourceField(field='SRC0', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
-      SourceField(field='SRC1', bits=8, pattern=(),
+      SourceField(field='SRC1', bits=8, mask=0x0, match=0x0,
         repeat=None, negate=None, alternatives=(
-          OperandEncoding(pattern=(), condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion=()),
+          OperandEncoding(mask=0x0, match=0x0, condition=None, kind='gpr', value=(2, 6), component=(0, 2), half=None, absolute=0, negate=0, last=0, assertion_mask=0x0, assertion_match=0x0),
         )),
     ),
   ),
-  'tcinv': bitsets.INSTRUCTION(pattern=(FixedBitField(63, 61, 0b101), FixedBitField(58, 54, 0b11100))),
-  'trunc.f': bitsets.INSTRUCTION_CAT2_1SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b001101))),
-  'wmm': bitsets.INSTRUCTION_CAT3_WMM(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1110), FixedBitField(42, 42, 0b0), FixedBitField(13, 13, 0b1))),
-  'wmm.accu': bitsets.INSTRUCTION_CAT3_WMM(pattern=(FixedBitField(63, 61, 0b011), FixedBitField(58, 55, 0b1110), FixedBitField(42, 42, 0b1), FixedBitField(13, 13, 0b1))),
-  'xor.b': bitsets.INSTRUCTION_CAT2_2SRC(pattern=(FixedBitField(63, 61, 0b010), FixedBitField(58, 53, 0b011111))),
+  'tcinv': bitsets.INSTRUCTION(mask=0xe7c0000000000000, match=0xa700000000000000),
+  'trunc.f': bitsets.INSTRUCTION_CAT2_1SRC(mask=0xe7e0000000000000, match=0x41a0000000000000),
+  'wmm': bitsets.INSTRUCTION_CAT3_WMM(mask=0xe780040000002000, match=0x6700000000002000),
+  'wmm.accu': bitsets.INSTRUCTION_CAT3_WMM(mask=0xe780040000002000, match=0x6700040000002000),
+  'xor.b': bitsets.INSTRUCTION_CAT2_2SRC(mask=0xe7e0000000000000, match=0x43e0000000000000),
 }
 
 # A names-only index; descriptions live in INSTRUCTIONS.

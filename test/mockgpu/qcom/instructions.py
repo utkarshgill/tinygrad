@@ -18,158 +18,16 @@ if TYPE_CHECKING:
 
 InstructionRunner = Callable[['WorkgroupBatch'], None]
 
-class CPUParameters(ctypes.Structure):
-  """Host execution parameters, not GPU registers."""
-  _fields_ = [(name, ctypes.c_uint32) for name in ('fiber_count', 'lane_capacity', 'predicate_component', 'group_size', 'wave_capacity')]
-
-# One argument order for compilation; execution binds these buffers by name.
-CPU_BUFFERS = {name: UOp.param(slot, dtype, size) for slot, (name, dtype, size) in enumerate((
-  ('parameters', dtypes.uint32, len(CPUParameters._fields_)), ('operands', dtypes.uint32, 32),
-  ('r', dtypes.uint32, 1 << 30), ('hr', dtypes.uint16, 1 << 30),
-  ('p', dtypes.uint32, 1 << 30), ('c', dtypes.uint32, 1 << 30),
-  ('enabled', dtypes.uint8, 1 << 17), ('addresses', dtypes.uint64, 1 << 20),
-  ('values', dtypes.uint32, 4 << 20), ('predicate_mask', dtypes.uint8, 1 << 17),
-  ('vmem', dtypes.uint8, 1 << 48), ('shared', dtypes.uint32, 1 << 24), ('first_active', dtypes.uint8, 1 << 17),
-))}
-
-def _parameter(name: str) -> UOp:
-  return CPU_BUFFERS['parameters'].index(getattr(CPUParameters, name).offset // ctypes.sizeof(ctypes.c_uint32)).load()
-
-@functools.cache
-def _compile(sink: UOp):
-  with Context(NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES='', CAPTURE_PROCESS_REPLAY=0, PROFILE=0):
-    program = to_program(sink.rtag(1), Device['CPU'].renderer)
-    names = tuple(CPU_BUFFERS)
-    return tuple(names[slot] for slot in program.arg.globals), get_runtime('CPU', program)
-
-@functools.cache
-def compile_predicate_mask():
-  count, stride, component = (_parameter(name) for name in ('fiber_count', 'lane_capacity', 'predicate_component'))
-  byte, bit = UOp.range((count + 7) // 8, 0), UOp.range(8, 1)
-  lane = byte * 8 + bit
-  # Read every live fiber, including parked fibers; a partial final byte has zero padding.
-  value = CPU_BUFFERS['p'].index((component * stride + lane).valid(lane < count)).load()
-  mask = (value.ne(0).cast(dtypes.uint32) << bit.cast(dtypes.uint32)).reduce(bit, arg=Ops.ADD)
-  sink = UOp.sink(CPU_BUFFERS['predicate_mask'].index(byte).store(mask.cast(dtypes.uint8)).end(byte), arg=KernelInfo(name='ir3_predicate_mask'))
-  arguments, runtime = _compile(sink)
-  return functools.partial(_run_native, arguments, runtime, None)
-
-class _Ctx:
-  """Symbolic register reads and writes; register numbers are runtime operands, not new kernels."""
-  def __init__(self, layout, repeat: int = 0):
-    self.layout, self.repeat = layout, repeat
-    self.scalar_values: list[int] = []
-    self.temp_count = 0
-    self.count, self.stride = _parameter('fiber_count'), _parameter('lane_capacity')
-
-  def active(self, lane): return self.selected(CPU_BUFFERS['enabled'], lane)
-
-  def selected(self, mask, lane):
-    mask = mask.index(lane // 8).load().cast(dtypes.uint32)
-    return ((mask >> (lane.cast(dtypes.uint32) & 7)) & 1).ne(0)
-
-  def scalar(self, value):
-    index = len(self.scalar_values)
-    self.scalar_values.append(value)
-    return CPU_BUFFERS['operands'].index(index).load()
-
-  def round_half(self, value):
-    # A bit-valued temporary preserves rounding through codegen's float -> half -> float simplification.
-    rounded = UOp.placeholder((1,), dtypes.uint16, slot=self.temp_count, addrspace=AddrSpace.REG)
-    self.temp_count += 1
-    return rounded.after(rounded.index(0).store(float_bits(value, True))).index(0).load().bitcast(dtypes.half)
-
-  def register(self, register: IR3Register, lane: UOp, offset: int = 0):
-    bank, cell, shift = self.layout.location(register.offset(offset) if offset else register)
-    index = self.scalar(cell)
-    if bank == 'shared':
-      group_size, wave_stride = _parameter('group_size'), _parameter('wave_capacity')
-      wave = self.layout.wave_index(lane, group_size)
-      index = index * wave_stride + wave
-    elif bank != 'c': index = index * self.stride + lane
-    return CPU_BUFFERS[bank].index(index), self.scalar(shift) if shift is not None else None
-
-  def source(self, source: IR3Source, half: bool, lane: UOp, floating=False):
-    value = source.value
-    if isinstance(value, IR3Register):
-      if value.kind not in ('r', 'hr', 'c', 'hc') or (value.kind in ('hr', 'hc')) != half:
-        raise ValueError(f'{value} disagrees with the encoded source width')
-      index, shift = self.register(value, lane, self.repeat if source.repeat else 0)
-      bits = index.load().cast(dtypes.uint32)
-      if shift is not None: bits = (bits >> shift) & 0xffff
-      if value.kind == 'hc' and self.layout.constant_demotion:
-        bits = self.round_half(bits.bitcast(dtypes.float32)).bitcast(dtypes.uint16).cast(dtypes.uint32) if floating else bits & 0xffff
-    elif isinstance(value, (float, int)):
-      bits = self.scalar((float_bits(value, half) if isinstance(value, float) else value) & (0xffff if half else 0xffffffff))
-    else: raise TypeError(f'invalid IR3 source {value!r}')
-    if floating:
-      sign = 0x8000 if half else 0x80000000
-      if source.absolute: bits = bits & (sign - 1)
-      if source.negate: bits = bits ^ sign
-    return bits
-
-  def stores(self, destinations, values, lane: UOp, *, shared_move: bool = False):
-    # Commit in order so two half writes to the same word preserve each other.
-    before = UOp.group()
-    for register, value in zip(destinations, values):
-      if self.repeat: register = register.offset(self.repeat)
-      if register.is_shared and not shared_move:
-        raise NotImplementedError('shared-register writes are only implemented for mov')
-      index, shift = self.register(register, lane)
-      # ir3_lower_subgroups.c: a move to a shared register selects the first active fiber.
-      active = self.selected(CPU_BUFFERS['first_active'], lane) if register.is_shared else self.active(lane)
-      index = index.replace(src=(index.src[0].after(before), index.src[1].valid(active)))
-      if register.kind == 'p': value = value.ne(0).cast(dtypes.uint32)
-      if shift is not None:
-        value = (index.load() & ~(UOp.const(0xffff, dtypes.uint32) << shift)) | ((value.cast(dtypes.uint32) & 0xffff) << shift)
-      before = index.store(value.cast(index.dtype))
-    return before
-
-  def compile(self, name: str, body: UOp) -> InstructionRunner:
-    # Own a snapshot for this stage; later stages may add operands. Execution never mutates it.
-    operands = (ctypes.c_uint32 * CPU_BUFFERS['operands'].numel())(*self.scalar_values)
-    arguments, runtime = _compile(UOp.sink(body, arg=KernelInfo(name='ir3_' + name.replace('.', '_'))))
-    return functools.partial(_run_native, arguments, runtime, operands)
-
-def _run_native(arguments, runtime, operands, batch: 'WorkgroupBatch') -> None:
-  if 'enabled' in arguments: batch.update_enabled()
-  if 'first_active' in arguments: batch.update_first_active()
-  runtime.fxn(*(operands if name == 'operands' else batch._native_args[name] for name in arguments))
-
-def float_bits(value, half: bool = False):
-  if isinstance(value, UOp): return value.cast(dtypes.half if half else dtypes.float32).bitcast(dtypes.uint16 if half else dtypes.uint32)
-  try: packed = struct.pack('<e' if half else '<f', float(value))
-  except OverflowError: packed = struct.pack('<e' if half else '<f', math.copysign(math.inf, value))
-  return int.from_bytes(packed, 'little')
-
-def as_float(bits: UOp, half: bool = False) -> UOp:
-  return bits.cast(dtypes.uint16 if half else dtypes.uint32).bitcast(dtypes.half if half else dtypes.float32)
-
-def signed(value: UOp, bits: int) -> UOp:
-  unsigned, integer = {8: (dtypes.uint8, dtypes.int8), 16: (dtypes.uint16, dtypes.int16), 32: (dtypes.uint32, dtypes.int32)}[bits]
-  return value.cast(unsigned).bitcast(integer).cast(dtypes.int32)
-
-def convert(value, source_type: int, destination_type: int, rounding: int):
-  pair = source_type, destination_type
-  match pair:
-    case (mesa.TYPE_U8, mesa.TYPE_U8) | (mesa.TYPE_U16, mesa.TYPE_U16) | (mesa.TYPE_U32, mesa.TYPE_U32): return value
-    case (mesa.TYPE_U8, mesa.TYPE_S16) | (mesa.TYPE_U8, mesa.TYPE_S32): return signed(value & 0xff, 8)
-    case (mesa.TYPE_U16, mesa.TYPE_S32): return value
-    case (mesa.TYPE_F32, mesa.TYPE_S32):
-      number = as_float(value)
-      return ((number >= -(2**63)) & (number < 2**63)).where(number, 0.0).cast(dtypes.int64).cast(dtypes.uint32)
-    case (mesa.TYPE_F16, mesa.TYPE_F32): number = as_float(value, half=True)
-    case (mesa.TYPE_F32, mesa.TYPE_F16): number = as_float(value)
-    case (mesa.TYPE_S16, mesa.TYPE_F32): number = signed(value, 16)
-    case (mesa.TYPE_S32, mesa.TYPE_F32): number = signed(value, 32)
-    case (mesa.TYPE_U16, mesa.TYPE_F16) | (mesa.TYPE_U16, mesa.TYPE_F32): number = value
-    case _: raise NotImplementedError(f'unsupported Cat1 conversion {pair}')
-  half = destination_type == mesa.TYPE_F16
-  bits = float_bits(number, half)
-  # Correct nearest rounding by one ULP when Cat1 requests rounding toward zero.
-  if rounding == mesa.ROUND_ZERO:
-    bits = bits - (as_float(bits, half).cast(dtypes.float64).abs() > number.cast(dtypes.float64).abs()).cast(bits.dtype)
-  return bits
+def prepare_instruction(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int) -> InstructionRunner:
+  """Prepare one data-instruction repeat; the program owns sequencing and PCs."""
+  if not instruction.operands_decoded: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}: operands not decoded')
+  if instruction.category in (CONTROL_CATEGORY, 7): raise ValueError('control instructions use execute_control')
+  for register in instruction.registers: layout.location(register)
+  if instruction.category == 1: prepare = prepare_move
+  elif instruction.category == 6: prepare = prepare_memory
+  elif instruction.category in (2, 3, 4): prepare = prepare_alu
+  else: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}')
+  return prepare(instruction, layout, repeat)
 
 def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int = 0) -> InstructionRunner:
   """Build numerical behavior for a register layout, without capturing live storage."""
@@ -288,37 +146,51 @@ def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: i
     case _: raise NotImplementedError(f'unsupported IR3 operation {name}')
   return context.compile(instruction.bitset, context.stores(instruction.dsts, [result], lane).end(lane))
 
-def resolve_local_private_addresses(batch, space: str, fibers, addresses, size: int, offset: int):
-  if space == 'private':
-    private = batch.private_memory
-    if private is None: raise RuntimeError('private memory is not connected')
-    if len(fibers) and batch.check_range is not None: batch.check_range(private.base, private.per_sp)
-    return [private.base + private.validate_offset(addresses[fiber] + offset, size, batch.private_offsets[fiber])
-            for fiber in fibers]
-  if space == 'local':
-    return [batch.local_address(addresses[fiber] + offset, size, fiber) for fiber in fibers]
-  raise NotImplementedError(f'unsupported memory space {space}')
-
-def validate_global_addresses(batch, fibers, addresses, size: int, offset: int) -> None:
-  """Check every active address before native code adds OFF and dereferences it."""
-  if not len(fibers): return
-  if isinstance(fibers, range) and fibers == range(batch.fiber_count):
-    raw = addresses[:batch.fiber_count]
-  else:
-    raw = [addresses[fiber] for fiber in fibers]
-  low, end = min(raw) + offset, max(raw) + offset + size
-  if low > 0 and end <= 1 << 64:
-    if batch.check_range is None: return
-    try: batch.check_range(low, end - low)
-    except ValueError: pass  # Separate valid allocations may not cover the entire span.
-    else: return
-  for fiber in fibers:
-    address = addresses[fiber] + offset
-    try:
-      if address <= 0 or address + size > 1 << 64: raise ValueError('address exceeds host memory range')
-      if batch.check_range is not None: batch.check_range(address, size)
-    except ValueError as error:
-      raise ValueError(f'invalid global memory access at fiber {fiber}: {address:#x}, offset={offset:#x}') from error
+def prepare_move(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int = 0) -> InstructionRunner:
+  if instruction.description.move is None: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}')
+  source_type, destination_type = instruction.fields['SRC_TYPE'], instruction.fields['DST_TYPE']
+  rounding = instruction.fields.get('ROUND', mesa.ROUND_ZERO)
+  count = instruction.source_count
+  if len(instruction.dsts) != count or len(instruction.srcs) != count:
+    raise NotImplementedError(f'{instruction.name} requires {count} destinations and sources')
+  if rounding not in (mesa.ROUND_ZERO, mesa.ROUND_EVEN) or rounding == mesa.ROUND_EVEN and (
+    source_type, destination_type) not in ((mesa.TYPE_F32, mesa.TYPE_F16), (mesa.TYPE_U16, mesa.TYPE_F16)):
+    raise NotImplementedError(f'{instruction.name} rounding mode {rounding} is not implemented')
+  if instruction.fields.get('DM', False) or instruction.fields.get('UL', False) or instruction.has_source_value_modifier:
+    raise NotImplementedError(f'{instruction.name} modifiers are not implemented')
+  half = source_type in (mesa.TYPE_U8, mesa.TYPE_U16, mesa.TYPE_S16, mesa.TYPE_F16)
+  context = _Ctx(layout, repeat)
+  lane = UOp.range(context.count, 0)
+  sources = [context.source(source, half, lane, floating=source_type in (mesa.TYPE_F16, mesa.TYPE_F32)) for source in instruction.srcs]
+  if (source_type, destination_type) == (mesa.TYPE_F32, mesa.TYPE_S32):
+    # Reject non-finite conversion before any destination changes or undefined native float-to-int cast.
+    snapshot = CPU_BUFFERS['values']
+    stores = UOp.group(*(snapshot.index(lane * 4 + i).store(source) for i, source in enumerate(sources)))
+    prepare = context.compile(instruction.bitset + '_sources', stores.end(lane))
+    sources = [snapshot.index(lane * 4 + i).load() for i in range(count)]
+  values = [convert(source, source_type, destination_type, rounding) for source in sources]
+  write_lane = lane
+  if count > 1:
+    # Finish every source read before writing possibly aliased destinations (swz/gat/sct).
+    snapshot = CPU_BUFFERS['values']
+    reads = UOp.group(*(snapshot.index(lane * 4 + i).store(value.cast(dtypes.uint32)) for i, value in enumerate(values))).end(lane)
+    write_lane = UOp.range(context.count, 1)
+    values = [snapshot.after(reads).index(write_lane * 4 + i).load() for i in range(count)]
+  body = context.stores(instruction.dsts, values, write_lane, shared_move=count == 1 and instruction.bitset.startswith('mov-'))
+  runner = context.compile(instruction.bitset, body.end(write_lane))
+  if (source_type, destination_type) != (mesa.TYPE_F32, mesa.TYPE_S32): return runner
+  def execute(batch):
+    prepare(batch)
+    values, first_active = batch.scratch['values'], batch.scratch['first_active']
+    for i in range(count):
+      shared = instruction.dsts[i].offset(repeat).is_shared
+      if shared: batch.update_first_active()
+      active = [values[lane * 4 + i] & 0x7fffffff for lane in batch.active_lanes()
+                if not shared or (first_active[lane // 8] >> (lane % 8)) & 1]
+      if any(value > 0x7f800000 for value in active): raise ValueError('cannot convert float NaN to integer')
+      if 0x7f800000 in active: raise OverflowError('cannot convert float infinity to integer')
+    runner(batch)
+  return execute
 
 def prepare_memory(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int = 0) -> InstructionRunner:
   if not all(name in instruction.fields for name in ('TYPE', 'OFF', 'SIZE')): raise ValueError('missing memory instruction fields')
@@ -375,65 +247,195 @@ def prepare_memory(instruction: IR3Instruction, layout: 'RegisterLayout', repeat
   def execute(batch):
     fibers = batch.active_lanes()
     prepare(batch)
-    if space == 'global': validate_global_addresses(batch, fibers, batch._addresses, components * width, offset)
+    addresses = batch.scratch['addresses']
+    if space == 'global': validate_global_addresses(batch, fibers, addresses, components * width, offset)
     else:
-      accesses = resolve_local_private_addresses(batch, space, fibers, batch._addresses, components * width, offset)
-      for fiber, address in zip(fibers, accesses): batch._addresses[fiber] = address
+      accesses = resolve_local_private_addresses(batch, space, fibers, addresses, components * width, offset)
+      for fiber, address in zip(fibers, accesses): addresses[fiber] = address
     commit(batch)
   return execute
 
-def prepare_move(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int = 0) -> InstructionRunner:
-  if instruction.description.move is None: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}')
-  source_type, destination_type = instruction.fields['SRC_TYPE'], instruction.fields['DST_TYPE']
-  rounding = instruction.fields.get('ROUND', mesa.ROUND_ZERO)
-  count = instruction.source_count
-  if len(instruction.dsts) != count or len(instruction.srcs) != count:
-    raise NotImplementedError(f'{instruction.name} requires {count} destinations and sources')
-  if rounding not in (mesa.ROUND_ZERO, mesa.ROUND_EVEN) or rounding == mesa.ROUND_EVEN and (
-    source_type, destination_type) not in ((mesa.TYPE_F32, mesa.TYPE_F16), (mesa.TYPE_U16, mesa.TYPE_F16)):
-    raise NotImplementedError(f'{instruction.name} rounding mode {rounding} is not implemented')
-  if instruction.fields.get('DM', False) or instruction.fields.get('UL', False) or instruction.has_source_value_modifier:
-    raise NotImplementedError(f'{instruction.name} modifiers are not implemented')
-  half = source_type in (mesa.TYPE_U8, mesa.TYPE_U16, mesa.TYPE_S16, mesa.TYPE_F16)
-  context = _Ctx(layout, repeat)
-  lane = UOp.range(context.count, 0)
-  sources = [context.source(source, half, lane, floating=source_type in (mesa.TYPE_F16, mesa.TYPE_F32)) for source in instruction.srcs]
-  if (source_type, destination_type) == (mesa.TYPE_F32, mesa.TYPE_S32):
-    # Reject non-finite conversion before any destination changes or undefined native float-to-int cast.
-    snapshot = CPU_BUFFERS['values']
-    stores = UOp.group(*(snapshot.index(lane * 4 + i).store(source) for i, source in enumerate(sources)))
-    prepare = context.compile(instruction.bitset + '_sources', stores.end(lane))
-    sources = [snapshot.index(lane * 4 + i).load() for i in range(count)]
-  values = [convert(source, source_type, destination_type, rounding) for source in sources]
-  write_lane = lane
-  if count > 1:
-    # Finish every source read before writing possibly aliased destinations (swz/gat/sct).
-    snapshot = CPU_BUFFERS['values']
-    reads = UOp.group(*(snapshot.index(lane * 4 + i).store(value.cast(dtypes.uint32)) for i, value in enumerate(values))).end(lane)
-    write_lane = UOp.range(context.count, 1)
-    values = [snapshot.after(reads).index(write_lane * 4 + i).load() for i in range(count)]
-  body = context.stores(instruction.dsts, values, write_lane, shared_move=count == 1 and instruction.bitset.startswith('mov-'))
-  runner = context.compile(instruction.bitset, body.end(write_lane))
-  if (source_type, destination_type) != (mesa.TYPE_F32, mesa.TYPE_S32): return runner
-  def execute(batch):
-    prepare(batch)
-    for i in range(count):
-      shared = instruction.dsts[i].offset(repeat).is_shared
-      if shared: batch.update_first_active()
-      active = [batch._values[lane * 4 + i] & 0x7fffffff for lane in batch.active_lanes()
-                if not shared or (batch._first_active[lane // 8] >> (lane % 8)) & 1]
-      if any(value > 0x7f800000 for value in active): raise ValueError('cannot convert float NaN to integer')
-      if 0x7f800000 in active: raise OverflowError('cannot convert float infinity to integer')
-    runner(batch)
-  return execute
+def resolve_local_private_addresses(batch, space: str, fibers, addresses, size: int, offset: int):
+  if space == 'private':
+    private = batch.private_memory
+    if private is None: raise RuntimeError('private memory is not connected')
+    if len(fibers) and batch.check_range is not None: batch.check_range(private.base, private.per_sp)
+    return [private.base + private.validate_offset(addresses[fiber] + offset, size, batch.private_offsets[fiber])
+            for fiber in fibers]
+  if space == 'local':
+    return [batch.local_address(addresses[fiber] + offset, size, fiber) for fiber in fibers]
+  raise NotImplementedError(f'unsupported memory space {space}')
 
-def prepare_instruction(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: int) -> InstructionRunner:
-  """Prepare one data-instruction repeat; the program owns sequencing and PCs."""
-  if not instruction.operands_decoded: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}: operands not decoded')
-  if instruction.category in (CONTROL_CATEGORY, 7): raise ValueError('control instructions use execute_control')
-  for register in instruction.registers: layout.location(register)
-  if instruction.category == 1: prepare = prepare_move
-  elif instruction.category == 6: prepare = prepare_memory
-  elif instruction.category in (2, 3, 4): prepare = prepare_alu
-  else: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}')
-  return prepare(instruction, layout, repeat)
+def validate_global_addresses(batch, fibers, addresses, size: int, offset: int) -> None:
+  """Check every active address before native code adds OFF and dereferences it."""
+  if not len(fibers): return
+  if isinstance(fibers, range) and fibers == range(batch.fiber_count):
+    raw = addresses[:batch.fiber_count]
+  else:
+    raw = [addresses[fiber] for fiber in fibers]
+  low, end = min(raw) + offset, max(raw) + offset + size
+  if low > 0 and end <= 1 << 64:
+    if batch.check_range is None: return
+    try: batch.check_range(low, end - low)
+    except ValueError: pass  # Separate valid allocations may not cover the entire span.
+    else: return
+  for fiber in fibers:
+    address = addresses[fiber] + offset
+    try:
+      if address <= 0 or address + size > 1 << 64: raise ValueError('address exceeds host memory range')
+      if batch.check_range is not None: batch.check_range(address, size)
+    except ValueError as error:
+      raise ValueError(f'invalid global memory access at fiber {fiber}: {address:#x}, offset={offset:#x}') from error
+
+def float_bits(value, half: bool = False):
+  if isinstance(value, UOp): return value.cast(dtypes.half if half else dtypes.float32).bitcast(dtypes.uint16 if half else dtypes.uint32)
+  try: packed = struct.pack('<e' if half else '<f', float(value))
+  except OverflowError: packed = struct.pack('<e' if half else '<f', math.copysign(math.inf, value))
+  return int.from_bytes(packed, 'little')
+
+def as_float(bits: UOp, half: bool = False) -> UOp:
+  return bits.cast(dtypes.uint16 if half else dtypes.uint32).bitcast(dtypes.half if half else dtypes.float32)
+
+def signed(value: UOp, bits: int) -> UOp:
+  unsigned, integer = {8: (dtypes.uint8, dtypes.int8), 16: (dtypes.uint16, dtypes.int16), 32: (dtypes.uint32, dtypes.int32)}[bits]
+  return value.cast(unsigned).bitcast(integer).cast(dtypes.int32)
+
+def convert(value, source_type: int, destination_type: int, rounding: int):
+  pair = source_type, destination_type
+  match pair:
+    case (mesa.TYPE_U8, mesa.TYPE_U8) | (mesa.TYPE_U16, mesa.TYPE_U16) | (mesa.TYPE_U32, mesa.TYPE_U32): return value
+    case (mesa.TYPE_U8, mesa.TYPE_S16) | (mesa.TYPE_U8, mesa.TYPE_S32): return signed(value & 0xff, 8)
+    case (mesa.TYPE_U16, mesa.TYPE_S32): return value
+    case (mesa.TYPE_F32, mesa.TYPE_S32):
+      number = as_float(value)
+      return ((number >= -(2**63)) & (number < 2**63)).where(number, 0.0).cast(dtypes.int64).cast(dtypes.uint32)
+    case (mesa.TYPE_F16, mesa.TYPE_F32): number = as_float(value, half=True)
+    case (mesa.TYPE_F32, mesa.TYPE_F16): number = as_float(value)
+    case (mesa.TYPE_S16, mesa.TYPE_F32): number = signed(value, 16)
+    case (mesa.TYPE_S32, mesa.TYPE_F32): number = signed(value, 32)
+    case (mesa.TYPE_U16, mesa.TYPE_F16) | (mesa.TYPE_U16, mesa.TYPE_F32): number = value
+    case _: raise NotImplementedError(f'unsupported Cat1 conversion {pair}')
+  half = destination_type == mesa.TYPE_F16
+  bits = float_bits(number, half)
+  # Correct nearest rounding by one ULP when Cat1 requests rounding toward zero.
+  if rounding == mesa.ROUND_ZERO:
+    bits = bits - (as_float(bits, half).cast(dtypes.float64).abs() > number.cast(dtypes.float64).abs()).cast(bits.dtype)
+  return bits
+
+# One argument order for compilation; execution binds these buffers by name.
+CPU_BUFFERS = {name: UOp.param(slot, dtype, size) for slot, (name, dtype, size) in enumerate((
+  ('operands', dtypes.uint32, 32),
+  ('r', dtypes.uint32, 1 << 30), ('hr', dtypes.uint16, 1 << 30),
+  ('p', dtypes.uint32, 1 << 30), ('c', dtypes.uint32, 1 << 30),
+  ('enabled', dtypes.uint8, 1 << 17), ('addresses', dtypes.uint64, 1 << 20),
+  ('values', dtypes.uint32, 4 << 20), ('predicate_mask', dtypes.uint8, 1 << 17),
+  ('vmem', dtypes.uint8, 1 << 48), ('shared', dtypes.uint32, 1 << 24), ('first_active', dtypes.uint8, 1 << 17),
+))}
+
+# Keep scalar slots after every buffer slot, including buffers unused by a particular instruction.
+CPU_SCALARS = {name: UOp.param(len(CPU_BUFFERS) + slot, dtypes.uint32, name=name, addrspace=AddrSpace.ALU, vmin_vmax=(0, (1 << 32) - 1))
+               for slot, name in enumerate(('fiber_count', 'lane_capacity', 'group_size', 'wave_capacity'))}
+
+class _Ctx:
+  """Symbolic register reads and writes; register numbers are runtime operands, not new kernels."""
+  def __init__(self, layout, repeat: int = 0):
+    self.layout, self.repeat = layout, repeat
+    self.scalar_values: list[int] = []
+    self.temp_count = 0
+    self.count, self.stride = CPU_SCALARS['fiber_count'], CPU_SCALARS['lane_capacity']
+
+  def active(self, lane): return self.selected(CPU_BUFFERS['enabled'], lane)
+
+  def selected(self, mask, lane):
+    mask = mask.index(lane // 8).load().cast(dtypes.uint32)
+    return ((mask >> (lane.cast(dtypes.uint32) & 7)) & 1).ne(0)
+
+  def scalar(self, value):
+    index = len(self.scalar_values)
+    self.scalar_values.append(value)
+    return CPU_BUFFERS['operands'].index(index).load()
+
+  def round_half(self, value):
+    # A bit-valued temporary preserves rounding through codegen's float -> half -> float simplification.
+    rounded = UOp.placeholder((1,), dtypes.uint16, slot=self.temp_count, addrspace=AddrSpace.REG)
+    self.temp_count += 1
+    return rounded.after(rounded.index(0).store(float_bits(value, True))).index(0).load().bitcast(dtypes.half)
+
+  def register(self, register: IR3Register, lane: UOp, offset: int = 0):
+    bank, cell, shift = self.layout.location(register.offset(offset) if offset else register)
+    index = self.scalar(cell)
+    if bank == 'shared':
+      group_size, wave_stride = CPU_SCALARS['group_size'], CPU_SCALARS['wave_capacity']
+      wave = self.layout.wave_index(lane, group_size)
+      index = index * wave_stride + wave
+    elif bank != 'c': index = index * self.stride + lane
+    return CPU_BUFFERS[bank].index(index), self.scalar(shift) if shift is not None else None
+
+  def source(self, source: IR3Source, half: bool, lane: UOp, floating=False):
+    value = source.value
+    if isinstance(value, IR3Register):
+      if value.kind not in ('r', 'hr', 'c', 'hc') or (value.kind in ('hr', 'hc')) != half:
+        raise ValueError(f'{value} disagrees with the encoded source width')
+      index, shift = self.register(value, lane, self.repeat if source.repeat else 0)
+      bits = index.load().cast(dtypes.uint32)
+      if shift is not None: bits = (bits >> shift) & 0xffff
+      if value.kind == 'hc' and self.layout.constant_demotion:
+        bits = self.round_half(bits.bitcast(dtypes.float32)).bitcast(dtypes.uint16).cast(dtypes.uint32) if floating else bits & 0xffff
+    elif isinstance(value, (float, int)):
+      bits = self.scalar((float_bits(value, half) if isinstance(value, float) else value) & (0xffff if half else 0xffffffff))
+    else: raise TypeError(f'invalid IR3 source {value!r}')
+    if floating:
+      sign = 0x8000 if half else 0x80000000
+      if source.absolute: bits = bits & (sign - 1)
+      if source.negate: bits = bits ^ sign
+    return bits
+
+  def stores(self, destinations, values, lane: UOp, *, shared_move: bool = False):
+    # Commit in order so two half writes to the same word preserve each other.
+    before = UOp.group()
+    for register, value in zip(destinations, values):
+      if self.repeat: register = register.offset(self.repeat)
+      if register.is_shared and not shared_move:
+        raise NotImplementedError('shared-register writes are only implemented for mov')
+      index, shift = self.register(register, lane)
+      # ir3_lower_subgroups.c: a move to a shared register selects the first active fiber.
+      active = self.selected(CPU_BUFFERS['first_active'], lane) if register.is_shared else self.active(lane)
+      index = index.replace(src=(index.src[0].after(before), index.src[1].valid(active)))
+      if register.kind == 'p': value = value.ne(0).cast(dtypes.uint32)
+      if shift is not None:
+        value = (index.load() & ~(UOp.const(0xffff, dtypes.uint32) << shift)) | ((value.cast(dtypes.uint32) & 0xffff) << shift)
+      before = index.store(value.cast(index.dtype))
+    return before
+
+  def compile(self, name: str, body: UOp) -> InstructionRunner:
+    # Own a snapshot for this stage; later stages may add operands. Execution never mutates it.
+    operands = (ctypes.c_uint32 * CPU_BUFFERS['operands'].numel())(*self.scalar_values)
+    arguments, runtime, scalars = _compile(UOp.sink(body, arg=KernelInfo(name='ir3_' + name.replace('.', '_'))))
+    return functools.partial(_run_native, arguments, runtime, scalars, operands)
+
+@functools.cache
+def _compile(sink: UOp):
+  with Context(NOOPT=1, CHECK_OOB=0, TUPLE_ORDER=0, EMULATED_DTYPES='', CAPTURE_PROCESS_REPLAY=0, PROFILE=0):
+    program = to_program(sink.rtag(1), Device['CPU'].renderer)
+    assert all(value.arg.slot > max(program.arg.globals, default=-1) for value in program.arg.vars), 'CPU scalars must follow buffers'
+    names = tuple(CPU_BUFFERS)
+    return tuple(names[slot] for slot in program.arg.globals), get_runtime('CPU', program), tuple(value.expr for value in program.arg.vars)
+
+@functools.cache
+def compile_predicate_mask(component: int):
+  count, stride = CPU_SCALARS['fiber_count'], CPU_SCALARS['lane_capacity']
+  byte, bit = UOp.range((count + 7) // 8, 0), UOp.range(8, 1)
+  lane = byte * 8 + bit
+  # Read every live fiber, including parked fibers; a partial final byte has zero padding.
+  value = CPU_BUFFERS['p'].index((component * stride + lane).valid(lane < count)).load()
+  mask = (value.ne(0).cast(dtypes.uint32) << bit.cast(dtypes.uint32)).reduce(bit, arg=Ops.ADD)
+  sink = UOp.sink(CPU_BUFFERS['predicate_mask'].index(byte).store(mask.cast(dtypes.uint8)).end(byte), arg=KernelInfo(name='ir3_predicate_mask'))
+  arguments, runtime, scalars = _compile(sink)
+  return functools.partial(_run_native, arguments, runtime, scalars, None)
+
+def _run_native(arguments, runtime, scalars, operands, batch: 'WorkgroupBatch') -> None:
+  if 'enabled' in arguments: batch.update_enabled()
+  if 'first_active' in arguments: batch.update_first_active()
+  pointers = (ctypes.addressof(operands) if name == 'operands' else 0 if name == 'vmem' else
+              batch.buffers[name]._buf for name in arguments)
+  runtime(*pointers, vals=tuple(getattr(batch, name) for name in scalars))

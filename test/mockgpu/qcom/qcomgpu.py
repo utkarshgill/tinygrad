@@ -6,60 +6,54 @@ from dataclasses import dataclass
 
 from tinygrad.runtime.autogen import mesa
 from test.mockgpu.qcom import a6xx_constants as a6xx
-from test.mockgpu.qcom.emu import DEFAULT_LOCAL_MEMORY_BYTES, Shader, Dispatch, PrivateMemory, RegisterLayout
+from test.mockgpu.qcom.emu import DEFAULT_LOCAL_MEMORY_BYTES, Dispatch, IR3Program, PrivateMemory, RegisterLayout
 
 @dataclass(frozen=True)
 class PM4Packet:
-  header: int
+  packet_type: int
+  target: int  # First register for type4; command opcode for type7.
   values: tuple[int, ...]
-
-  @property
-  def packet_type(self) -> int:
-    # freedreno_pm4.h: the upper four bits identify the packet type.
-    return self.header & 0xf0000000
-
-  @property
-  def target(self) -> int:
-    if self.packet_type == mesa.CP_TYPE4_PKT: return (self.header >> 8) & 0x3ffff
-    if self.packet_type == mesa.CP_TYPE7_PKT: return (self.header >> 16) & 0x7f
-    raise NotImplementedError(f'unsupported PM4 packet type {self.packet_type:#x}')
 
 def _parity(value: int) -> int:
   return 1 ^ (value.bit_count() & 1)
 
 def decode_pm4(words: tuple[int, ...], start: int = 0) -> Iterator[tuple[int, PM4Packet]]:
   """Decode packets as reached, yielding their offsets in 32-bit command words."""
-  # Mesa freedreno_pm4.h: pm4_pkt4_hdr / pm4_pkt7_hdr (bits high to low).
-  # Type4: type[31:28], reg parity[27], reserved[26], register[25:8], count parity[7], count[6:0].
-  # Type7: type[31:28], reserved[27:24], opcode parity[23], opcode[22:16], count parity[15], reserved[14], count[13:0].
   if type(start) is not int or not 0 <= start <= len(words): raise ValueError(f'invalid PM4 word cursor {start}')
   position = start
   while position < len(words):
-    header = words[position]
-    if not 0 <= header <= 0xffffffff: raise ValueError('PM4 words must be unsigned 32-bit integers')
-
-    packet = PM4Packet(header, ())
-    if packet.packet_type == mesa.CP_TYPE4_PKT:
-      count = header & 0x7f
-      first_register = packet.target
-      expected = (mesa.CP_TYPE4_PKT | count | _parity(count) << 7 |
-                  first_register << 8 | _parity(first_register) << 27)
-      if count == 0: raise ValueError('empty PM4 register write')
-      if first_register + count > 0x40000: raise ValueError('PM4 register write exceeds register space')
-    elif packet.packet_type == mesa.CP_TYPE7_PKT:
-      count = header & 0x3fff
-      opcode = packet.target
-      expected = mesa.CP_TYPE7_PKT | count | _parity(count) << 15 | opcode << 16 | _parity(opcode) << 23
-    else:
-      raise NotImplementedError(f'unsupported PM4 packet type {packet.packet_type:#x}')
-
-    if header != expected: raise ValueError(f'invalid PM4 packet header {header:#x}')
+    packet_type, target, count = _decode_pm4_header(words[position])
     end = position + 1 + count
     if end > len(words): raise ValueError('truncated PM4 packet')
     values = words[position + 1:end]
     if any(not 0 <= word <= 0xffffffff for word in values): raise ValueError('PM4 words must be unsigned 32-bit integers')
-    yield position, PM4Packet(header, values)
+    yield position, PM4Packet(packet_type, target, values)
     position = end
+
+def _decode_pm4_header(header: int) -> tuple[int, int, int]:
+  """Validate one header and return (packet_type, target, payload word count)."""
+  # Mesa freedreno_pm4.h: pm4_pkt4_hdr / pm4_pkt7_hdr (bits high to low).
+  # Type4: type[31:28], reg parity[27], reserved[26], register[25:8], count parity[7], count[6:0].
+  # Type7: type[31:28], reserved[27:24], opcode parity[23], opcode[22:16], count parity[15], reserved[14], count[13:0].
+  if not 0 <= header <= 0xffffffff: raise ValueError('PM4 words must be unsigned 32-bit integers')
+
+  packet_type = header & 0xf0000000
+  if packet_type == mesa.CP_TYPE4_PKT:
+    count = header & 0x7f
+    target = (header >> 8) & 0x3ffff
+    expected = (mesa.CP_TYPE4_PKT | count | _parity(count) << 7 |
+                target << 8 | _parity(target) << 27)
+    if count == 0: raise ValueError('empty PM4 register write')
+    if target + count > 0x40000: raise ValueError('PM4 register write exceeds register space')
+  elif packet_type == mesa.CP_TYPE7_PKT:
+    count = header & 0x3fff
+    target = (header >> 16) & 0x7f
+    expected = mesa.CP_TYPE7_PKT | count | _parity(count) << 15 | target << 16 | _parity(target) << 23
+  else:
+    raise NotImplementedError(f'unsupported PM4 packet type {packet_type:#x}')
+
+  if header != expected: raise ValueError(f'invalid PM4 packet header {header:#x}')
+  return packet_type, target, count
 
 
 class QCOMGPU:
@@ -184,10 +178,12 @@ class QCOMGPU:
     local_id, workgroup_id, workgroup_size = self.system_value_locations()
     const_config = self.registers.get(mesa.REG_A6XX_SP_CS_CONST_CONFIG)
     constants = self.constant_words() if const_config is None or const_config & mesa.A6XX_SP_CS_CONST_CONFIG_ENABLED else ()
-    shader = Shader(code=self.shader_image(), layout=self.register_layout(), constants=constants,
-                    local_id_register=local_id, workgroup_id_register=workgroup_id, workgroup_size_constant=workgroup_size,
-                    local_memory_size=self.local_memory_size(), private_memory=self.private_memory())
-    dispatch = Dispatch(shader, (values[1], values[2], values[3]), self.local_size())
+    code, layout = self.shader_image(), self.register_layout()
+    local_memory_size, private_memory = self.local_memory_size(), self.private_memory()
+    local_size = self.local_size()
+    dispatch = Dispatch(IR3Program.from_binary(code), layout, (values[1], values[2], values[3]), local_size, constants=constants,
+                        local_id_register=local_id, workgroup_id_register=workgroup_id, workgroup_size_constant=workgroup_size,
+                        local_memory_size=local_memory_size, private_memory=private_memory)
     dispatch.execute(self.check_range)
 
   def execute_packet(self, packet: PM4Packet) -> bool | None:
@@ -228,14 +224,6 @@ class QCOMGPU:
       1 + ((control & mesa.A6XX_SP_CS_NDRANGE_0_LOCALSIZEY__MASK) >> mesa.A6XX_SP_CS_NDRANGE_0_LOCALSIZEY__SHIFT),
       1 + ((control & mesa.A6XX_SP_CS_NDRANGE_0_LOCALSIZEZ__MASK) >> mesa.A6XX_SP_CS_NDRANGE_0_LOCALSIZEZ__SHIFT),
     )
-
-  def global_size(self) -> tuple[int, int, int]:
-    return (self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_1], self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_3],
-            self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_5])
-
-  def global_offset(self) -> tuple[int, int, int]:
-    return (self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_2], self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_4],
-            self.registers[mesa.REG_A6XX_SP_CS_NDRANGE_6])
 
   def register_layout(self) -> RegisterLayout:
     if mesa.REG_A6XX_SP_CS_CNTL_0 not in self.registers: raise ValueError('compute shader control is not set')
