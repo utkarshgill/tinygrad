@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from tinygrad.helpers import DEV, round_up
 from tinygrad.runtime.autogen import kgsl, libc
+from tinygrad.runtime.support.c import DLL
 from test.mockgpu.driver import VirtDriver, VirtFile, VirtFileDesc
 from test.mockgpu.qcom.qcomgpu import QCOMGPU
 
@@ -28,7 +29,6 @@ class GPUObject:
   size: int
   owner_fd: int
   address: int | None = None
-  metadata: bytes = b''
   user_mem: bool = False
 
   def contains(self, address: int, size: int, owner_fd: int) -> bool:
@@ -42,9 +42,6 @@ class KGSLSubmission:
   size: int
   cursor: int = 0  # Offset in 32-bit command words.
 
-  def pm4_words(self) -> tuple[int, ...]:
-    return tuple((ctypes.c_uint32 * (self.size // 4)).from_address(self.gpu_address))
-
 @dataclass
 class KGSLDrawContext:
   owner_fd: int
@@ -52,7 +49,6 @@ class KGSLDrawContext:
   next_timestamp: int = 0
   completed_timestamp: int = 0
   faulted: bool = False
-  power_level: int | None = None
   drawqueue: deque[KGSLSubmission] = field(default_factory=deque)
 
   def execute(self, check_range: typing.Callable[[int, int, int], GPUObject]) -> bool:
@@ -65,9 +61,10 @@ class KGSLDrawContext:
         if submission.timestamp != (self.completed_timestamp + 1) & 0xffffffff:
           raise RuntimeError(f'out-of-order KGSL timestamp {submission.timestamp}')
         check_range(submission.gpu_address, submission.size, self.owner_fd)
-        blocked_at = self.gpu.execute(submission.pm4_words(), submission.cursor)
+        words = (ctypes.c_uint32 * (submission.size // 4)).from_address(submission.gpu_address)
+        blocked_at = self.gpu.execute(tuple(words), submission.cursor)
         if blocked_at is not None:
-          made_progress |= blocked_at != submission.cursor
+          if blocked_at != submission.cursor: made_progress = True
           submission.cursor = blocked_at
           break
         self.completed_timestamp = submission.timestamp
@@ -92,31 +89,25 @@ class KGSLFileDesc(VirtFileDesc):
     self.driver = driver
     self.closed = False
 
-  def _check_open(self):
-    if self.closed: raise OSError(errno.EBADF, 'closed KGSL descriptor')
-
-  @property
-  def submission_error(self) -> BaseException | None:
-    return self.driver.submission_errors.get(self.fd)
-
   def ioctl(self, fd: int, request: int, argp: int):
     with self.driver._lock:
-      self._check_open()
+      if self.closed: raise OSError(errno.EBADF, 'closed KGSL descriptor')
       struct_type, handler = self.driver.ioctl_handlers.get(request, (None, None))
+      error = self.driver.submission_errors.get(self.fd)
       # A failed descriptor admits only cleanup, identically through Python and the native ABI.
-      if self.submission_error is not None and handler not in (self.driver._gpuobj_free, self.driver._sharedmem_free):
-        raise QCOMSubmissionError(f'QCOM submission failed on fd {self.fd}') from self.submission_error
+      if error is not None and handler not in (self.driver._gpuobj_free, self.driver._sharedmem_free):
+        raise QCOMSubmissionError(f'QCOM submission failed on fd {self.fd}') from error
       # Match the full request before dereferencing argp.
       if struct_type is None or handler is None: raise NotImplementedError(f'unsupported KGSL ioctl request {request:#x}')
-      args = struct_type.from_address(argp)
+      request_data = struct_type.from_address(argp)
       if handler != self.driver._waittimestamp:
-        return handler(args, self.fd)
+        return handler(request_data, self.fd)
     # Timestamp waits release the lock so other owners and close can make progress.
-    return handler(args, self.fd)
+    return handler(request_data, self.fd)
 
   def mmap(self, start: int, size: int, prot: int, flags: int, fd: int, offset: int):
     with self.driver._lock:
-      self._check_open()
+      if self.closed: raise OSError(errno.EBADF, 'closed KGSL descriptor')
       return self.driver.kgsl_mmap(start, size, prot, flags, offset, self.fd)
 
   def close(self, fd: int):
@@ -134,16 +125,17 @@ def _ioctl_callback(fd: int, request: int, argp: int) -> int:
   file = tracked_fds.get(fd)
   if not isinstance(file, KGSLFileDesc):
     return _native_ioctl(ctypes.c_int(fd), ctypes.c_ulong(request), ctypes.c_void_p(argp))
+  errors = file.driver.submission_errors
   try:
-    previous_error = file.submission_error
+    previous_error = errors.get(fd)
     result = file.ioctl(fd, request, argp)
     file.driver._drain(raise_errors=False)
-    if file.submission_error is previous_error: return result
+    if errors.get(fd) is previous_error: return result
   except BaseException as error:
     # Admission failures belong to this fd. Execution failures are recorded
     # against their actual owner by _drain and do not escape the native call.
     with file.driver._lock:
-      if not file.closed: file.driver.submission_errors.setdefault(fd, error)
+      if not file.closed: errors.setdefault(fd, error)
   ctypes.set_errno(errno.EIO)
   return -1
 
@@ -177,7 +169,11 @@ class QCOMDriver(VirtDriver):
 
   def open(self, name, flags, mode, virtfile):
     if any(t.interface == 'MOCK' and t.device == 'QCOM' for t in DEV.value):
-      setattr(libc.dll, 'ioctl', _ioctl_callback)
+      native_address = ctypes.cast(_native_ioctl, ctypes.c_void_p).value
+      for library in DLL._loaded_.values():
+        symbol = getattr(library, 'ioctl', None)
+        if symbol is not None and ctypes.cast(symbol, ctypes.c_void_p).value == native_address:
+          setattr(library, 'ioctl', _ioctl_callback)
     fd = self.next_fd
     self.next_fd += 1
     return virtfile.fdcls(fd)
@@ -204,9 +200,8 @@ class QCOMDriver(VirtDriver):
     with self._lock:
       if address < 0 or size <= 0 or address + size > 1 << 64:
         raise ValueError(f'invalid GPU memory range {address:#x}:{address + size:#x}')
-      cached = self._last_range
-      if cached is not None:
-        object_id, gpu_object = cached
+      if self._last_range is not None:
+        object_id, gpu_object = self._last_range
         if self.gpu_objects.get(object_id) is not gpu_object:
           self._last_range = None
         elif gpu_object.contains(address, size, owner_fd):
@@ -226,7 +221,7 @@ class QCOMDriver(VirtDriver):
         for context in self.contexts.values():
           if not context.drawqueue: continue
           try:
-            made_progress |= context.execute(self._gpu_object_for_range)
+            if context.execute(self._gpu_object_for_range): made_progress = True
           except BaseException as error:
             self.submission_errors.setdefault(context.owner_fd, error)
             if raise_errors: raise
@@ -287,7 +282,7 @@ class QCOMDriver(VirtDriver):
     if not request.value: raise ValueError('KGSL power constraint is null')
 
     constraint = kgsl.struct_kgsl_device_constraint.from_address(typing.cast(int, request.value))
-    context = self._context(constraint.context_id, owner_fd)
+    self._context(constraint.context_id, owner_fd)
     if constraint.type != kgsl.KGSL_CONSTRAINT_PWRLEVEL:
       raise NotImplementedError(f'unsupported KGSL constraint {constraint.type:#x}')
     if constraint.size < ctypes.sizeof(kgsl.struct_kgsl_device_constraint_pwrlevel):
@@ -297,7 +292,6 @@ class QCOMDriver(VirtDriver):
     power = kgsl.struct_kgsl_device_constraint_pwrlevel.from_address(typing.cast(int, constraint.data))
     if power.level != kgsl.KGSL_CONSTRAINT_PWR_MAX:
       raise NotImplementedError(f'unsupported KGSL power level {power.level}')
-    context.power_level = power.level
     return 0
 
   def _gpuobj_alloc(self, request: kgsl.struct_kgsl_gpuobj_alloc, owner_fd: int) -> int:
@@ -321,16 +315,7 @@ class QCOMDriver(VirtDriver):
     if cache_mode == kgsl.KGSL_CACHEMODE_WRITETHROUGH: cache_mode = kgsl.KGSL_CACHEMODE_WRITEBACK
     flags = kgsl.KGSL_MEMFLAGS_USE_CPU_MAP | _flag('KGSL_MEMALIGN', _PAGE_ALIGNMENT_BITS) | _flag('KGSL_CACHEMODE', cache_mode)
 
-    metadata = b''
-    if request.metadata_len and request.metadata:
-      metadata = bytearray(ctypes.string_at(request.metadata, min(request.metadata_len, kgsl.KGSL_GPUOBJ_ALLOC_METADATA_MAX)))
-      # Linux isprint() includes the upper Latin-1 range.
-      for index, value in enumerate(metadata):
-        if value == 0: break
-        if not (0x20 <= value <= 0x7e or 0xa0 <= value <= 0xff): metadata[index] = ord('?')
-      metadata = bytes(metadata)
-
-    request.id = self._register_object(GPUObject(size, owner_fd, metadata=metadata))
+    request.id = self._register_object(GPUObject(size, owner_fd))
     request.size = request.mmapsize = size
     request.flags = flags
     return 0
@@ -339,14 +324,12 @@ class QCOMDriver(VirtDriver):
     object_id = self.next_object_id
     self.next_object_id += 1
     self.gpu_objects[object_id] = gpu_object
-    self._last_range = None
     return object_id
 
   def _free_object(self, object_id: int, owner_fd: int) -> None:
     gpu_object = self.gpu_objects.get(object_id)
     if gpu_object is None or gpu_object.owner_fd != owner_fd: raise ValueError(f'invalid KGSL object {object_id}')
     self.gpu_objects.pop(object_id)
-    self._last_range = None
 
   def _gpuobj_free(self, request: kgsl.struct_kgsl_gpuobj_free, owner_fd: int) -> int:
     if request.flags or request.priv or request.type or request.len:
@@ -442,5 +425,4 @@ class QCOMDriver(VirtDriver):
       if address == ctypes.c_void_p(-1).value:
         raise OSError('KGSL object mapping failed')
       gpu_object.address = address
-      self._last_range = None
       return address

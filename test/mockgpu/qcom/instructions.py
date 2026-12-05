@@ -10,7 +10,7 @@ from tinygrad.helpers import Context
 from tinygrad.uop.ops import UOp, Ops, KernelInfo, AddrSpace
 from tinygrad.codegen import to_program
 from tinygrad.engine.realize import get_runtime
-from test.mockgpu.qcom import ir3_constants as constants
+from test.mockgpu.qcom import ir3_constants as constants, a6xx_constants as a6xx
 from test.mockgpu.qcom.ir3 import CONTROL_CATEGORY, IR3Instruction, IR3Register, IR3Source, _memory_info
 
 if TYPE_CHECKING:
@@ -24,6 +24,15 @@ def prepare_instruction(instruction: IR3Instruction, layout: 'RegisterLayout', r
   if instruction.category in (CONTROL_CATEGORY, 7): raise ValueError('control instructions use execute_control')
   for register in instruction.registers: layout.location(register)
   if instruction.category == 1: prepare = prepare_move
+  elif instruction.bitset == 'stib.b':
+    coordinates, values = (source.value for source in instruction.srcs)
+    assert isinstance(coordinates, IR3Register) and isinstance(values, IR3Register)
+    return functools.partial(execute_image_store, coordinates, values, instruction.fields['UAV'])
+  elif instruction.bitset == 'isam':
+    coordinates, destination = instruction.srcs[0].value, instruction.dst
+    assert isinstance(coordinates, IR3Register) and destination is not None
+    if coordinates.kind != 'r' or destination.kind != 'r': raise NotImplementedError('isam requires full general registers')
+    return functools.partial(execute_image_load, coordinates, destination, instruction.fields['TEX'], instruction.fields['SAMP'])
   elif instruction.category == 6: prepare = prepare_memory
   elif instruction.category in (2, 3, 4): prepare = prepare_alu
   else: raise NotImplementedError(f'unsupported IR3 operation {instruction.bitset}')
@@ -49,7 +58,7 @@ def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: i
       if name != 'cmps.f' and instruction.has_source_value_modifier:
         raise NotImplementedError(f'{name} value modifiers are not implemented')
       left, right = (context.source(source, half, lane, floating=name == 'cmps.f') for source in sources)
-      if name == 'cmps.f': left, right = (as_float(value, half).cast(dtypes.float32) for value in (left, right))
+      if name == 'cmps.f': left, right = (as_float(flush_denorm(value, half), half).cast(dtypes.float32) for value in (left, right))
       elif name == 'cmps.s': left, right = signed(left, source_bits), signed(right, source_bits)
       match constants.ENUMS['#cond'].get(instruction.fields['COND']) if 'COND' in instruction.fields else None:
         case 'lt': result = left < right
@@ -65,7 +74,8 @@ def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: i
       if saturate and instruction.category not in (2, 3): raise NotImplementedError(f'{name} saturation is not implemented')
       if dst.kind == 'p': raise NotImplementedError(f'{name} does not support a predicate destination')
       if name in ('mad.f16', 'mad.f32') and half != (name == 'mad.f16'): raise ValueError(f'{name} source precision disagrees with the opcode')
-      values = [as_float(context.source(source, half, lane, floating=True), half).cast(dtypes.float32) for source in sources]
+      values = [context.source(source, half, lane, floating=True) for source in sources]
+      values = [as_float(flush_denorm(value, half), half).cast(dtypes.float32) for value in values]
       match name, values:
         case 'add.f', [left, right]: result = left + right
         case 'mul.f', [left, right]: result = left * right
@@ -85,7 +95,7 @@ def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: i
           # A6xx MAD rounds its product at source precision; volatile scratch preserves rounding before the add.
           scratch = CPU_BUFFERS['values']
           scratch = scratch.replace(arg=replace(scratch.arg, volatile=True))
-          write_product = scratch.index(lane * 4).store(float_bits(left * right, half).cast(dtypes.uint32))
+          write_product = scratch.index(lane * 4).store(flush_denorm(float_bits(left * right, half), half).cast(dtypes.uint32))
           product = as_float(scratch.after(write_product).index(lane * 4).load(), half).cast(dtypes.float32)
           result = product + add
         case 'exp2' | 'hexp2', [value]: result = value.alu(Ops.EXP2)
@@ -98,8 +108,10 @@ def prepare_alu(instruction: IR3Instruction, layout: 'RegisterLayout', repeat: i
         # NIR fsat: fmin(fmax(result, +0), 1), including NaN -> +0 and -0 -> +0.
         result = (result > 0.0).where((result < 1.0).where(result, 1.0), 0.0)
       # Round at source precision before converting to the destination width.
-      if half and not destination_half: result = context.round_half(result)
-      result = float_bits(result, destination_half)
+      if half and not destination_half: result = as_float(flush_denorm(context.round_half(result).bitcast(dtypes.uint16), True), True)
+      # A full-to-half ALU destination uses the same conversion policy as cov.
+      if destination_half and not half: result = convert(float_bits(result), mesa.TYPE_F32, mesa.TYPE_F16, mesa.ROUND_ZERO)
+      else: result = flush_denorm(float_bits(result, destination_half), destination_half)
     case ('add.u' | 'sub.u' | 'and.b' | 'or.b' | 'xor.b' | 'min.u' | 'max.u' | 'min.s' | 'max.s' | 'mull.u' |
           'not.b' | 'shl.b' | 'shr.b' | 'ashr.b' | 'absneg.s' | 'madsh.m16' | 'sel.b16' | 'sel.b32' | 'shrg'):
       if saturate: raise NotImplementedError(f'{name} saturation is not implemented')
@@ -255,6 +267,75 @@ def prepare_memory(instruction: IR3Instruction, layout: 'RegisterLayout', repeat
     commit(batch)
   return execute
 
+def execute_image_store(coordinates: IR3Register, values: IR3Register, binding: int, batch: 'WorkgroupBatch') -> None:
+  fibers = batch.active_lanes()
+  if not len(fibers): return
+  base, width, height, pitch = image_layout(batch, binding)
+  stores = []
+  for fiber in fibers:
+    x, y = (batch.read_register(coordinates.offset(component), fiber) for component in range(2))
+    if x >= width or y >= height: continue
+    address = base + y * pitch + x * 16
+    batch.check_range(address, 16)
+    value = struct.pack('<4I', *(batch.read_register(values.offset(component), fiber) for component in range(4)))
+    stores.append((address, value))
+  for address, value in stores: ctypes.memmove(address, value, len(value))
+
+
+def execute_image_load(coordinates: IR3Register, destination: IR3Register, binding: int, sampler: int, batch: 'WorkgroupBatch') -> None:
+  fibers = batch.active_lanes()
+  if not len(fibers): return
+  validate_image_sampler(batch, sampler)
+  base, width, height, pitch = image_layout(batch, binding, texture=True)
+  for component in range(4): batch.layout.location(destination.offset(component))
+  reads = []
+  for fiber in fibers:
+    x, y = (batch.read_register(coordinates.offset(component), fiber) for component in range(2))
+    if x >= width or y >= height: raise NotImplementedError('image border-color reads are not supported')
+    address = base + y * pitch + x * 16
+    batch.check_range(address, 16)
+    reads.append((fiber, struct.unpack('<4I', ctypes.string_at(address, 16))))
+  for fiber, values in reads:
+    for component, value in enumerate(values): batch.write_register(destination.offset(component), fiber, value)
+
+
+def image_layout(batch: 'WorkgroupBatch', binding: int, texture: bool = False) -> tuple[int, int, int, int]:
+  """Return pixel address, width, height and row pitch in bytes."""
+  base, count = (batch.dispatch.texture_descriptor_base, batch.dispatch.texture_descriptor_count) if texture else \
+                (batch.dispatch.image_descriptor_base, batch.dispatch.image_descriptor_count)
+  if not 0 <= binding < count: raise ValueError(f'unbound image {binding}')
+  descriptor = struct.Struct(f'<{a6xx.FDL6_TEX_CONST_DWORDS}I')
+  address = base + binding * descriptor.size
+  if batch.check_range is None: raise ValueError('image descriptor lookup requires mapped memory')
+  batch.check_range(address, descriptor.size)
+  words = descriptor.unpack(ctypes.string_at(address, descriptor.size))
+  if words[3] & (mesa.A6XX_TEX_CONST_3_TILE_ALL | mesa.A6XX_TEX_CONST_3_FLAG):
+    raise NotImplementedError('tiled or compressed image descriptors are not supported')
+  expected_word0 = mesa.FMT6_32_32_32_32_FLOAT << mesa.A6XX_TEX_CONST_0_FMT__SHIFT
+  if texture:
+    expected_word0 |= 0x8  # ops_qcom._tex sets this flag; Mesa's descriptor XML leaves bit 3 unnamed.
+    expected_word0 |= sum(channel << getattr(mesa, f'A6XX_TEX_CONST_0_SWIZ_{axis}__SHIFT') for channel, axis in enumerate('XYZW'))
+  if words[0] != expected_word0 or \
+      words[2] >> mesa.A6XX_TEX_CONST_2_TYPE__SHIFT != mesa.A6XX_TEX_2D:
+    raise NotImplementedError('unsupported image descriptor: expected linear RGBA32 float 2D')
+  return (words[4] | words[5] << 32, words[1] & mesa.A6XX_TEX_CONST_1_WIDTH__MASK,
+          (words[1] & mesa.A6XX_TEX_CONST_1_HEIGHT__MASK) >> mesa.A6XX_TEX_CONST_1_HEIGHT__SHIFT,
+          (words[2] & mesa.A6XX_TEX_CONST_2_PITCH__MASK) >> mesa.A6XX_TEX_CONST_2_PITCH__SHIFT)
+
+
+def validate_image_sampler(batch: 'WorkgroupBatch', binding: int) -> None:
+  if batch.dispatch.isam_mode != mesa.ISAMMODE_GL: raise NotImplementedError('image sampling requires GL mode')
+  if not 0 <= binding < batch.dispatch.sampler_descriptor_count: raise ValueError(f'unbound sampler {binding}')
+  descriptor = struct.Struct(f'<{a6xx.A6XX_TEX_SAMP_DWORDS}I')
+  address = batch.dispatch.sampler_descriptor_base + binding * descriptor.size
+  if batch.check_range is None: raise ValueError('sampler lookup requires mapped memory')
+  batch.check_range(address, descriptor.size)
+  clamp = mesa.A6XX_TEX_CLAMP_TO_BORDER
+  expected = (sum(clamp << getattr(mesa, f'A6XX_TEX_SAMP_0_WRAP_{axis}__SHIFT') for axis in 'STR'),
+              mesa.A6XX_TEX_SAMP_1_UNNORM_COORDS | mesa.A6XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF, 0, 0)
+  if descriptor.unpack(ctypes.string_at(address, descriptor.size)) != expected: raise NotImplementedError('unsupported image sampler')
+
+
 def resolve_local_private_addresses(batch, space: str, fibers, addresses, size: int, offset: int):
   if space == 'private':
     private = batch.private_memory
@@ -296,6 +377,10 @@ def float_bits(value, half: bool = False):
 def as_float(bits: UOp, half: bool = False) -> UOp:
   return bits.cast(dtypes.uint16 if half else dtypes.uint32).bitcast(dtypes.half if half else dtypes.float32)
 
+def flush_denorm(bits: UOp, half: bool = False) -> UOp:
+  exponent, sign = (0x7c00, 0x8000) if half else (0x7f800000, 0x80000000)
+  return (bits & exponent).ne(0).where(bits, bits & sign)
+
 def signed(value: UOp, bits: int) -> UOp:
   unsigned, integer = {8: (dtypes.uint8, dtypes.int8), 16: (dtypes.uint16, dtypes.int16), 32: (dtypes.uint32, dtypes.int32)}[bits]
   return value.cast(unsigned).bitcast(integer).cast(dtypes.int32)
@@ -320,7 +405,7 @@ def convert(value, source_type: int, destination_type: int, rounding: int):
   # Correct nearest rounding by one ULP when Cat1 requests rounding toward zero.
   if rounding == mesa.ROUND_ZERO:
     bits = bits - (as_float(bits, half).cast(dtypes.float64).abs() > number.cast(dtypes.float64).abs()).cast(bits.dtype)
-  return bits
+  return flush_denorm(bits, half) if half else bits
 
 # One argument order for compilation; execution binds these buffers by name.
 CPU_BUFFERS = {name: UOp.param(slot, dtype, size) for slot, (name, dtype, size) in enumerate((

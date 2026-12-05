@@ -17,6 +17,7 @@ def run_mock(source: str, tmp_path: Path, hcq_runtime: str):
 @pytest.mark.parametrize('call_before_open', [False, True])
 def test_native_ioctl_preserves_runtime_and_executes_jit_inputs(tmp_path, hcq_runtime, call_before_open):
   run_mock('''
+    from tinygrad.runtime.autogen import mesa  # Load a libc dependency before installing the mock ioctl.
     import ctypes, gc, os
     from tinygrad import Device, Tensor, TinyJit, dtypes
     from tinygrad.runtime.ops_qcom import QCOMComputeQueue, QCOMDevice
@@ -129,6 +130,29 @@ def test_native_ioctl_executes_float_clip(tmp_path, hcq_runtime, bounds):
   '''.replace('BOUNDS', repr(bounds)), tmp_path, hcq_runtime)
 
 
+def test_image_matmul_matches_numpy(tmp_path, hcq_runtime):
+  run_mock('''
+    import numpy as np
+    from tinygrad import Context, Tensor
+    a = np.arange(15, dtype=np.float32).reshape(5, 3)
+    b = np.arange(15, dtype=np.float32).reshape(3, 5) - 7
+    with Context(IMAGE=1, FLOAT16=0): actual = (Tensor(a) @ Tensor(b)).numpy()
+    np.testing.assert_array_equal(actual, a @ b)
+  ''', tmp_path, hcq_runtime)
+
+
+def test_float_flush_and_destination_conversion(tmp_path, hcq_runtime):
+  run_mock('''
+    import numpy as np
+    from tinygrad import Tensor
+    values = Tensor(np.array([1e-45, -1e-39, 1.0], np.float32))
+    np.testing.assert_array_equal((values * 1.5).numpy().view(np.uint32), [0, 0x80000000, 0x3fc00000])
+    values = Tensor(np.array([1 + 2**-11 + 2**-13, 1e5, 2**-15 + 2**-17], np.float32))
+    actual = (values * Tensor(np.ones(3, np.float32))).half().numpy().view(np.uint16)
+    np.testing.assert_array_equal(actual, [0x3c00, 0x7bff, 0])
+  ''', tmp_path, hcq_runtime)
+
+
 def test_native_ioctl_executes_half_mad_jit(tmp_path, hcq_runtime):
   run_mock('''
     from tinygrad import Device, Tensor, TinyJit, dtypes
@@ -137,6 +161,8 @@ def test_native_ioctl_executes_half_mad_jit(tmp_path, hcq_runtime):
     def compute(a, b, c): return (a * b + c).realize()
 
     cases = (
+      ((2**-8, 2**-8, 2**-8, 2**-8), (2**-8, 2**-8, 2**-8, 2**-8),
+       (2**-14, -2**-14, 0.0, 0.0), (2**-14, -2**-14, 0.0, 0.0)),
       ((1.0009765625, -2.0, 0.25, 2.0), (1.0009765625, 3.0, 2.0, 0.5), (-1.00390625, 1.0, 0.25, -1.0),
        (-0.001953125, -5.0, 0.75, 0.0)),
       ((0.5, 2.0, -1.0, 4.0), (1.0, 3.0, 4.0, 0.5), (2**-12, 1.0, 0.0, -1.0), (0.5, 7.0, -4.0, 1.0)),

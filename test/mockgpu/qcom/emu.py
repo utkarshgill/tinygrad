@@ -104,6 +104,13 @@ class Dispatch:
   workgroup_size_constant: int | None = None
   local_memory_size: int = DEFAULT_LOCAL_MEMORY_BYTES
   private_memory: PrivateMemory | None = None
+  image_descriptor_base: int = 0
+  image_descriptor_count: int = 0
+  texture_descriptor_base: int = 0
+  texture_descriptor_count: int = 0
+  sampler_descriptor_base: int = 0
+  sampler_descriptor_count: int = 0
+  isam_mode: int = 0
 
   def execute(self, check_range=None) -> None:
     """Execute using the caller's range validator; the caller keeps mapped memory alive."""
@@ -194,6 +201,7 @@ class WorkgroupBatch:
     self.wave_capacity = self.wave_index(lane_capacity - 1) + 1
     self.check_range = check_range
     self.private_memory = dispatch.private_memory
+    self.dispatch = dispatch
 
     self.buffers = {kind: Buffer('CPU', size, dtype).ensure_allocated()
                     for kind, (dtype, size) in self.layout.buffer_specs(lane_capacity, self.wave_capacity).items()}
@@ -273,13 +281,6 @@ class WorkgroupBatch:
     self.register_view(register)[self.wave_index(fiber) if register.is_shared else fiber] = (
       bool(value) if register.kind == 'p' else value & (0xffff if register.kind == 'hr' else 0xffffffff))
 
-  def read_lanes(self, register: IR3Register, selection):
-    view = self.register_view(register)
-    if register.is_shared:
-      lanes = range(*selection.indices(self.fiber_count)) if isinstance(selection, slice) else selection
-      return array(view.format, (view[self.wave_index(int(lane))] for lane in lanes))
-    return view[selection] if isinstance(selection, slice) else array(view.format, (view[int(lane)] for lane in selection))
-
   def register_view(self, register: IR3Register):
     """One value per lane for ordinary registers, one per wave for shared registers."""
     if (bound := self._register_views.get(register.key)) is None:
@@ -291,22 +292,11 @@ class WorkgroupBatch:
       self._register_views[register.key] = bound
     return bound
 
-  def write_lanes(self, register: IR3Register, selection, values):
-    view = self.register_view(register)
-    lanes = range(*selection.indices(self.lane_capacity)) if isinstance(selection, slice) else selection
-    for lane, value in zip(lanes, values):
-      view[self.wave_index(int(lane)) if register.is_shared else int(lane)] = bool(value) if register.kind == 'p' else int(value)
-
   def write_fibers(self, register: IR3Register, values: array):
     """Load one full-register component across all live fibers."""
     if register.kind != 'r' or register.is_shared or values.typecode != 'I' or len(values) != self.fiber_count:
       raise ValueError('fiber values must be one unsigned word per live fiber in a full register')
     self.register_view(register)[:self.fiber_count] = values
-
-  def read_c(self, register: IR3Register) -> int:
-    if register.kind != 'c': raise ValueError(f'expected c register, got {register.kind}')
-    buffer, index, _ = self.layout.location(register)
-    return self._views[buffer][index]
 
   def active_lanes(self) -> range | tuple[int, ...]:
     """Reuse enabled lane indices until the mask or live lane count changes."""

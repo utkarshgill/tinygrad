@@ -86,6 +86,7 @@ def _memory_info(bitset: str, data_type: int | None) -> tuple[str, bool, int]:
     case 'ldg' | 'stg': space = 'global'
     case 'ldl' | 'stl' | 'ldlw' | 'stlw': space = 'local'
     case 'ldp' | 'stp': space = 'private'
+    case 'stib.b': space = 'image'
     case _: raise NotImplementedError(f'unsupported Cat6 instruction {bitset}')
   match data_type:
     case mesa.TYPE_U8: width = 1
@@ -136,6 +137,7 @@ class IR3Instruction:
   def source_count(self) -> int:
     instruction = raw.INSTRUCTIONS[self.bitset]
     if instruction.move is not None: return len(instruction.move[0])
+    if instruction.category == 5: return len(self.srcs)
     if instruction.category == 6: return 1 if _memory_info(self.bitset, self.fields['TYPE'])[1] else 2
     return len(instruction.sources)
 
@@ -257,6 +259,15 @@ def _decode_alu(name: str, fields: dict[str, int | bool], word: int) -> IR3Instr
   return IR3Instruction(name, (destination,), sources, fields, word)
 
 def _decode_cat6(form: str, fields: dict[str, int | bool], word: int) -> IR3Instruction:
+  if form == 'stib.b':
+    direct = not (fields['MODE'] or fields['BINDLESS'] or fields['BASE'])
+    float4 = fields['TYPED'] and fields['TYPE'] == mesa.TYPE_F32 and fields['TYPE_SIZE_MINUS_ONE'] == 3
+    if not direct or not float4 or fields['D_MINUS_ONE'] != 1 or \
+        any(fields[name] for name in ('HAS_OFFSET', 'OFFSET_HI', 'OFFSET_LO', 'RCK')):
+      return IR3Instruction(form, (), (), fields, word, operands_decoded=False)
+    # Mesa's STIB encode maps put coordinates in SRC2 and stored values in SRC1.
+    coordinates, values = _decode_gpr(fields['SRC2']), _decode_gpr(fields['SRC1'])
+    return IR3Instruction(form, (), (IR3Source(coordinates), IR3Source(values)), fields, word)
   try:
     _, is_load, element_bytes = _memory_info(form, fields['TYPE'])
   except NotImplementedError: return IR3Instruction(form, (), (), fields, word, operands_decoded=False)
@@ -276,6 +287,13 @@ def _decode_instruction(word: int) -> IR3Instruction:
     case 0: return _decode_cat0(name, fields, word)
     case 1: return _decode_cat1(name, fields, word)
     case 2 | 3 | 4: return _decode_alu(name, fields, word)
+    case 5 if name == 'isam':
+      float4 = fields['FULL'] and fields['TYPE'] == mesa.TYPE_F32 and fields['WRMASK'] == 0xf
+      # Keep the captured raw flags; Mesa marks 1D as an inverse display bit.
+      plain = not any(fields[flag] for flag in ('S2EN_BINDLESS', 'BASE', 'BASE_HI', '1D', '3D', 'A', 'SV', 'O', 'SRC2_IMM_OFFSET'))
+      if not float4 or not plain: return IR3Instruction(name, (), (), fields, word, operands_decoded=False)
+      destination, coordinates = _decode_gpr(fields['DST']), _decode_gpr(fields['SRC1'])
+      return IR3Instruction(name, (destination,), (IR3Source(coordinates),), fields, word)
     case 6: return _decode_cat6(name, fields, word)
     case 7: return IR3Instruction(name, (), (), fields, word)
     case _: return IR3Instruction(name, (), (), fields, word, operands_decoded=False)

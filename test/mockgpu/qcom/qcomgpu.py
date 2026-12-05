@@ -69,7 +69,6 @@ class QCOMGPU:
   def __init__(self, check_range: Callable[[int, int], object] | None = None,
                clock: Callable[[], float] | None = None):
     self.registers: dict[int, int] = {}
-    self.operation_mode: int | None = None
     self.loaded_state: dict[tuple[int, int], bytes] = {}
     self.check_range = check_range
     self._clock = clock or time.monotonic
@@ -81,7 +80,6 @@ class QCOMGPU:
       raise NotImplementedError(f'unsupported CP_SET_MARKER control word {control:#x}')
     mode = (control & mesa.A6XX_CP_SET_MARKER_0_MODE__MASK) >> mesa.A6XX_CP_SET_MARKER_0_MODE__SHIFT
     if mode != mesa.RM6_COMPUTE: raise NotImplementedError(f'unsupported A6xx operation mode {mode}')
-    self.operation_mode = mode
 
   def _wait_reg_mem(self, values: tuple[int, ...]) -> bool:
     if len(values) != 6: raise ValueError('invalid CP_WAIT_REG_MEM payload')
@@ -181,9 +179,26 @@ class QCOMGPU:
     code, layout = self.shader_image(), self.register_layout()
     local_memory_size, private_memory = self.local_memory_size(), self.private_memory()
     local_size = self.local_size()
+    config = self.registers.get(mesa.REG_A6XX_SP_CS_CONFIG, 0)
+    image_count = (config & mesa.A6XX_SP_CS_CONFIG_NUAV__MASK) >> mesa.A6XX_SP_CS_CONFIG_NUAV__SHIFT
+    image_base = self.registers.get(mesa.REG_A6XX_SP_CS_UAV_BASE, 0) | \
+                 self.registers.get(mesa.REG_A6XX_SP_CS_UAV_BASE + 1, 0) << 32
+    texture_count = (config & mesa.A6XX_SP_CS_CONFIG_NTEX__MASK) >> mesa.A6XX_SP_CS_CONFIG_NTEX__SHIFT
+    texture_base = self.registers.get(mesa.REG_A6XX_SP_CS_TEXMEMOBJ_BASE, 0) | \
+                   self.registers.get(mesa.REG_A6XX_SP_CS_TEXMEMOBJ_BASE + 1, 0) << 32
+    sampler_count = (config & mesa.A6XX_SP_CS_CONFIG_NSAMP__MASK) >> mesa.A6XX_SP_CS_CONFIG_NSAMP__SHIFT
+    sampler_base = self.registers.get(mesa.REG_A6XX_SP_CS_SAMPLER_BASE, 0) | \
+                   self.registers.get(mesa.REG_A6XX_SP_CS_SAMPLER_BASE + 1, 0) << 32
+    mode = self.registers.get(mesa.REG_A6XX_SP_MODE_CNTL, 0)
+    isam_mode = (mode & mesa.A6XX_SP_MODE_CNTL_ISAMMODE__MASK) >> mesa.A6XX_SP_MODE_CNTL_ISAMMODE__SHIFT
+    if sampler_count and self.registers.get(mesa.REG_A6XX_TPL1_MODE_CNTL, 0) != isam_mode:
+      raise NotImplementedError('unsupported shader/texture mode configuration')
     dispatch = Dispatch(IR3Program.from_binary(code), layout, (values[1], values[2], values[3]), local_size, constants=constants,
                         local_id_register=local_id, workgroup_id_register=workgroup_id, workgroup_size_constant=workgroup_size,
-                        local_memory_size=local_memory_size, private_memory=private_memory)
+                        local_memory_size=local_memory_size, private_memory=private_memory,
+                        image_descriptor_base=image_base, image_descriptor_count=image_count,
+                        texture_descriptor_base=texture_base, texture_descriptor_count=texture_count,
+                        sampler_descriptor_base=sampler_base, sampler_descriptor_count=sampler_count, isam_mode=isam_mode)
     dispatch.execute(self.check_range)
 
   def execute_packet(self, packet: PM4Packet) -> bool | None:
