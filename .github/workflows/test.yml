@@ -656,10 +656,14 @@ jobs:
         with:
           key: qcom-mock
           deps: "testing_unit mesa"
-      - name: Run QCOM add
+      - name: Run QCOM tests
         run: |
           DEV=MOCK+QCOM:IR3 CACHELEVEL=0 python -m pytest \
-            test/test_tiny.py::TestTiny::test_plus \
+            test/qcom \
+            test/test_tiny.py::TestTiny::test_gemv \
+            test/test_tiny.py::TestTiny::test_hgemm \
+            test/external/external_test_image.py::TestImage::test_create_image \
+            test/external/external_test_image.py::TestImage::test_add_image \
             test/backend/test_ops.py::TestOps::test_add -q
 
 # ****** Compile-only Tests ******
